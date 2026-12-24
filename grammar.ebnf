@@ -1,4 +1,4 @@
-(* Swain Shell (swash), grammar draft 2: commands and variables.
+(* Swain Shell (swash), grammar draft 5: commands, reports, waits, variables and arithmetic.
 
    Notation:  "x"       this text            [ x ]     optional
               a b       a, then b            { x }     none or more
@@ -16,15 +16,20 @@ line            = [ statement ] { ";" [ statement ] } ;
 
 statement       = assignment
                 | console_command
-                | [ TARGET ] vehicle_command ;
+                | [ TARGET ] vehicle_command
+                | block ;
 
-assignment      = "let" WORD "=" value ;
-value           = NUMBER | QUANTITY | STRING | WORD | VARIABLE | TARGET ;
+assignment      = NAME "=" value ;
+
+(* Each command to all of the vehicles, one after another. *)
+block           = TARGET "{" { separator } vehicle_command
+                             { separator { separator } vehicle_command }
+                             { separator } "}" ;
+separator       = ";" | NEWLINE ;
 
 (* About the console itself, so never addressed to a vehicle. *)
-console_command = "help" [ WORD | "let" ]
-                | "vars"
-                | "vehicles" ;
+console_command = "help" [ WORD ]
+                | "report" ( "vars" | "vehicles" ) ;
 
 vehicle_command = "arm"
                 | "disarm"
@@ -35,50 +40,73 @@ vehicle_command = "arm"
                 | "mode" mode_name
                 | "goto" destination
                 | "mission" ( "start" | "pause" )
-                | "param" "get" WORD
                 | "param" "set" WORD plain
-                | "status" ;
+                | "report" reading
+                | "wait" ( amount | "until" condition [ "for" amount ] ) ;
 
-mode_name       = WORD { WORD } | STRING | VARIABLE ;
+(* Asks, and changes nothing. *)
+reading         = "status" | "alt" | "heading" | "speed" | "battery" | "mode"
+                | "position" | "armed"
+                | "param" WORD ;
+
+(* Words here are the mode's own name. A variable goes in brackets: mode (m). *)
+mode_name       = WORD { WORD } | STRING | "(" value ")" ;
+
+condition       = [ "not" ] ( "armed" | "mode" mode_name )
+                | ( "alt" | "speed" | "battery" | "heading" )
+                  ( "<" | "<=" | ">" | ">=" ) amount ;
 
 (* One frame to a goto: compass, body and position do not mix. *)
-destination     = ( compass | body | position ) [ vertical ]
-                | vertical ;
+destination     = ( compass | position ) [ vertical ]
+                | body [ vertical | heave ]
+                | vertical
+                | heave ;
 
 compass         = north_south [ east_west ]
                 | east_west [ north_south ] ;
 north_south     = ( "north" | "south" ) length ;
 east_west       = ( "east" | "west" ) length ;
 
-body            = nose_tail [ port_starboard ]
-                | port_starboard [ nose_tail ] ;
-nose_tail       = ( "nose" | "tail" ) length ;
-port_starboard  = ( "port" | "starboard" ) length ;
+body            = surge [ sway ]
+                | sway [ surge ] ;
+surge           = "surge" length ;                (* forward *)
+sway            = "sway" length ;                 (* to the right *)
+heave           = "heave" length ;                (* up *)
 
 position        = "lat" plain "lon" plain ;
 
 vertical        = ( "alt" | "up" | "down" ) length ;
 
-length          = NUMBER | QUANTITY | VARIABLE ;
-plain           = NUMBER | VARIABLE ;             (* takes no unit *)
+(* One value among a command's words. More than that goes in brackets, so that
+   "param set A -5" and "goto north 10 east -h" can be read only one way. *)
+length          = amount ;
+amount          = [ "-" ] ( NUMBER | QUANTITY | NAME | "(" value ")" ) ;
+plain           = [ "-" ] ( NUMBER | NAME | "(" value ")" ) ;    (* takes no unit *)
+
+value           = product { ( "+" | "-" ) product } ;
+product         = factor { ( "*" | "/" ) factor } ;
+factor          = "-" factor
+                | NUMBER | QUANTITY | STRING | NAME | TARGET
+                | "(" value ")" ;
 
 
 (* ── Lexer ───────────────────────────────────────────────────────────────── *)
 
 (* The longest token wins. Blanks and comments separate tokens and are dropped.
-   Two tokens need a blank between them unless one is "=", ";" or NEWLINE, so
-   10q is an error, not 10 followed by q. Text in quotes above matches in any
-   case, except a UNIT. *)
+   Two tokens need a blank between them unless one is NEWLINE or one of
+   = ; ( ) { } + - * / < > <= >=  so 10q is an error, not 10 followed by q. A "-" or "," may
+   not touch the number in @2: a list is @[1-4], so @1-4 is an error. Text in quotes
+   above matches in any case, except a UNIT. *)
 
-TARGET          = "@" ( INTEGER | "all" | VARIABLE | "[" SPAN { "," SPAN } "]" ) ;
-SPAN            = { BLANK } INTEGER { BLANK } [ "-" { BLANK } INTEGER { BLANK } ] ;
+TARGET          = "@" ( INTEGER | "all" | NAME | "[" MEMBER { "," MEMBER } "]" ) ;
+MEMBER          = { BLANK } ( INTEGER { BLANK } [ "-" { BLANK } INTEGER ] | NAME ) { BLANK } ;
 
-VARIABLE        = "$" WORD ;
 QUANTITY        = NUMBER UNIT ;
-NUMBER          = [ "-" ] INTEGER [ "." INTEGER ] ;
-UNIT            = "m" | "km" | "ft" | "m/s" | "s" | "deg" ;
+NUMBER          = INTEGER [ "." INTEGER ] ;
+UNIT            = "m" | "km" | "ft" | "m/s" | "s" | "min" | "deg" | "%" ;    (* 10m/span is 10m / span *)
 STRING          = '"' { CHARACTER | "\" ( '"' | "\" ) } '"' ;
 WORD            = ( LETTER | "_" ) { LETTER | DIGIT | "_" } ;    (* not a RESERVED one *)
+NAME            = WORD ;                                         (* nor a KEYWORD: a variable *)
 
 INTEGER         = DIGIT { DIGIT } ;
 DIGIT           = "0".."9" ;
@@ -90,5 +118,12 @@ BLANK           = " " | ? a tab ? ;
 COMMENT         = "#" { ? any character except a line end ? } ;
 
 (* Kept back for later versions, so that adding them breaks no script. *)
-RESERVED        = "let" | "if" | "else" | "while" | "for" | "in" | "end" | "wait"
-                | "until" | "def" | "return" | "and" | "or" | "not" | "true" | "false" ;
+RESERVED        = "let" | "if" | "else" | "when" | "while" | "for" | "in" | "repeat"
+                | "end" | "def" | "return" | "and" | "or" | "not"
+                | "true" | "false" ;
+
+KEYWORD         = "arm" | "disarm" | "interlock" | "takeoff" | "land" | "rtl" | "mode"
+                | "goto" | "mission" | "param" | "help" | "report" | "status" | "vars"
+                | "vehicles" | "heading" | "speed" | "battery" | "position" | "armed"
+                | "wait" | "until" | "all" | "north" | "south" | "east" | "west" | "surge" | "sway" | "heave"
+                | "lat" | "lon" | "alt" | "up" | "down" ;

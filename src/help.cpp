@@ -33,16 +33,27 @@ constexpr Entry ENTRIES[] = {
     { "rtl",       "rtl",                         "Return to launch" },
     { "mode",      "mode guided",                 "Change flight mode" },
     { "goto",      "goto north 20 east 10 alt 50",
-      "Go somewhere. north south east west follow the compass, nose tail port starboard\n"
-      "follow the vehicle's heading, lat and lon are a position. End with alt for a height\n"
-      "above home, or up or down from the current one" },
+      "Go somewhere. north south east west follow the compass, lat and lon are a position.\n"
+      "surge 10 sway 5 heave 2 is 10 m forward, 5 m to the right and 2 m up as the vehicle\n"
+      "points, and negative the other way. End with alt for a height above home, or up or\n"
+      "down from the current one" },
     { "mission",   "mission start|pause",         "Start or pause the mission" },
-    { "param",     "param get NAME, param set NAME 5", "Read or change a parameter" },
-    { "status",    "status",                      "How the vehicle is" },
-    { "let",       "let h = 10m",                 "Set a variable, used as $h. A group of vehicles\n"
-                                                  "is let team = @[1-4], used as @$team" },
-    { "vars",      "vars",                        "List the variables" },
-    { "vehicles",  "vehicles",                    "List the connected vehicles" },
+    { "param",     "param set NAME 5",            "Change a parameter. report param NAME reads it" },
+    { "report",    "report alt",
+      "Ask the vehicle for something. report takes status, alt, heading, speed, battery,\n"
+      "mode, position, armed or param NAME, and vehicles or vars, which are about the console" },
+    { "status",    "report status",               "How the vehicle is" },
+    { "wait",      "wait until alt > 9m",
+      "Hold up the rest of the line, until every vehicle named is there at once. Takes alt,\n"
+      "speed, battery or heading with < or >, armed, not armed, or mode and its name. It gives\n"
+      "up after 60 s, or as long as you say: wait until not armed for 2min. wait 8s just waits" },
+    { "variables", "h = 10m",                     "Set a variable, used as takeoff h. Arithmetic goes in\n"
+                                                  "brackets: takeoff (h + 5m). Text goes in quotes:\n"
+                                                  "m = \"guided\", used as mode (m)" },
+    { "groups",    "@[1-4] { arm; takeoff 10m }", "Several commands to the same vehicles. A group can\n"
+                                                  "have a name: team = @[1-4], used as @team" },
+    { "vars",      "report vars",                 "List the variables" },
+    { "vehicles",  "report vehicles",             "List the connected vehicles" },
     { "help",      "help goto",                   "This list, or more about one command" },
 };
 
@@ -61,7 +72,8 @@ std::string help_text(const std::string& topic)
         out += line + what.substr(0, what.find_first_of(".\n")) + "\n";
     }
     if (!want.empty()) return {};
-    return out + "Start a line with @2, @[1-4,6] or @all to choose vehicles. ; separates commands";
+    return out + "A vehicle answers WILCO if it will do something, UNABLE if it will not\n"
+                 "Start a line with @2, @[1-4,6] or @all to choose vehicles. ; separates commands";
 }
 
 } // namespace swash

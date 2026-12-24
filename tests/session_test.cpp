@@ -43,12 +43,14 @@ struct Fake {
     std::vector<uint32_t>          connected{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     std::optional<uint32_t>        selected = 1;
     std::map<uint32_t, swash::Pose> poses;
+    std::map<uint32_t, swash::Readings> readings;   // else those of READY
+    double                         clock = 100.0;
     std::vector<std::string>       calls;      // "arm 2"
     std::vector<swash::GotoTarget> targets;
     std::vector<swash::Pending>    replies;    // unanswered, when `hold`
     std::vector<swash::Confirmation> asked;
     std::optional<swash::Pending>  question;   // unanswered, when `hold_question`
-    std::string                    out, errors;
+    std::string                    out, errors, brought_out;
     std::string                    refuse;     // the call to turn down
     bool                           hold = false, hold_question = false, say_yes = true;
 
@@ -76,7 +78,14 @@ struct Fake {
             const auto it = poses.find(v);
             return it != poses.end() ? it->second : swash::Pose{ { { 47.4, 8.5 } }, 0.0, 10.0 };
         };
-        h.print = [this](std::string_view s, swash::Tone t) {
+        h.now      = [this] { return clock; };
+        h.readings = [this](V v) {
+            const auto it = readings.find(v);
+            return it != readings.end() ? it->second : swash::Readings{ 10.0, 90.0, 0.5, 80.0, false };
+        };
+        h.in_mode  = [](V, const std::string& m) { return std::optional<bool>(m == "guided"); };
+        h.print = [this](std::string_view s, swash::Tone t, swash::Span strong) {
+            if (strong.end > strong.begin) brought_out += std::string(s.substr(strong.begin, strong.end - strong.begin)) + " ";
             (t == swash::Tone::Error ? errors : out) += std::string(s) + "\n";
         };
         h.confirm = [this](const swash::Confirmation& c) {
@@ -93,7 +102,6 @@ struct Fake {
         h.return_to_launch = simple("rtl");
         h.mission_start    = simple("start");
         h.mission_pause    = simple("pause");
-        h.status           = simple("status");
         h.interlock = [this](V v, bool high) { return call((high ? "high " : "low ") + std::to_string(v)); };
         h.takeoff   = [this](V v, double m) { return call("takeoff " + std::to_string(v) + " " + std::to_string(m)); };
         h.set_mode  = [this](V v, const std::string& m) { return call("mode " + std::to_string(v) + " " + m); };
@@ -101,7 +109,7 @@ struct Fake {
             targets.push_back(t);
             return call("goto " + std::to_string(v));
         };
-        h.param_get = [this](V v, const std::string& n) { return call("get " + std::to_string(v) + " " + n); };
+        h.report    = [this](V v, const swash::Report& r) { return call(std::to_string(v) + " " + to_string(swash::Action(r))); };
         h.param_set = [this](V v, const std::string& n, double x) {
             return call("set " + std::to_string(v) + " " + n + " " + std::to_string(x));
         };
@@ -142,7 +150,9 @@ void examples()
     const std::string all{ std::istreambuf_iterator<char>(valid), {} };
     Fake              f;
     swash::Session    s(f.host());
-    check(s.run(all) && !s.busy() && f.errors.empty() && f.calls.size() > 40,
+    const bool        ran = s.run(all);
+    for (int i = 0; i < 100 && s.busy(); ++i) { f.clock += 1.0; s.poll(); }
+    check(ran && !s.busy() && f.errors.empty() && f.calls.size() > 40,
           "valid.swash runs  " + f.errors);
 
     std::string line;
@@ -180,11 +190,13 @@ void gotos()
 
     goes("goto north 20 east 10 alt 50", facing(77), 47.4 + 20 * N, 8.5 + 10 * E, 50);
     goes("goto south 20 west 10",        facing(77), 47.4 - 20 * N, 8.5 - 10 * E, 10);
-    goes("goto nose 10 starboard 5",     facing(0),   47.4 + 10 * N, 8.5 + 5 * E, 10);
-    goes("goto nose 10 starboard 5",     facing(90),  47.4 - 5 * N,  8.5 + 10 * E, 10);
-    goes("goto nose 10 starboard 5",     facing(180), 47.4 - 10 * N, 8.5 - 5 * E, 10);
-    goes("goto tail 10 port 5",          facing(180), 47.4 + 10 * N, 8.5 + 5 * E, 10);
-    goes("goto nose 100",                facing(30),  47.4 + 86.6025404 * N, 8.5 + 50 * E, 10);
+    goes("goto surge 10 sway 5",     facing(0),   47.4 + 10 * N, 8.5 + 5 * E, 10);
+    goes("goto surge 10 sway 5",     facing(90),  47.4 - 5 * N,  8.5 + 10 * E, 10);
+    goes("goto surge 10 sway 5",     facing(180), 47.4 - 10 * N, 8.5 - 5 * E, 10);
+    goes("goto surge -10 sway -5",          facing(180), 47.4 + 10 * N, 8.5 + 5 * E, 10);
+    goes("goto surge 100",                facing(30),  47.4 + 86.6025404 * N, 8.5 + 50 * E, 10);
+    goes("goto surge 100 sway 0 heave -4", facing(30), 47.4 + 86.6025404 * N, 8.5 + 50 * E, 6);
+    goes("goto heave 5",                 facing(0),   47.4, 8.5, 15);
     goes("goto up 5",                    facing(0),   47.4, 8.5, 15);
     goes("goto down 15",                 facing(0),   47.4, 8.5, -5);
     goes("goto alt 100ft",               facing(0),   47.4, 8.5, 30.48);
@@ -202,7 +214,7 @@ void gotos()
     };
     // Vehicle 1 could go, but 2 cannot, so neither is sent it.
     unknown("@[1,2] goto north 5", {}, "position is not known");
-    unknown("@[1,2] goto nose 5", { { { 1.0, 1.0 } }, {}, 5.0 }, "heading is not known");
+    unknown("@[1,2] goto surge 5", { { { 1.0, 1.0 } }, {}, 5.0 }, "heading is not known");
     unknown("@[1,2] goto north 5", { { { 1.0, 1.0 } }, 0.0, {} }, "height is not known");
     unknown("@[1,2] goto lat 1 lon 1", {}, "height is not known");
     unknown("@[1,2] goto east 5", { { { 90.0, 1.0 } }, 0.0, 5.0 }, "not lead to a place");
@@ -227,20 +239,20 @@ void waiting()
         check(f.all_calls() == "mode 1 guided, mode 2 guided, land 1", "then goes on");
         f.replies[2].accept("on the ground");
         s.poll();
-        check(!s.busy() && f.out.find("vehicle 1: on the ground") != std::string::npos, "and ends");
+        check(!s.busy() && f.out.find("[vehicle 1] WILCO: on the ground") != std::string::npos, "and ends");
     }
     {   // A refusal drops the rest, and is remembered while others are waited for.
         Fake f;
         f.hold = true;
         swash::Session s(f.host());
-        s.run("@[1,2] land; rtl; let h = 5");
+        s.run("@[1,2] land; rtl; h = 5");
         f.replies[0].refuse("denied");
         s.poll();
         check(s.busy(), "a refusal waits for the other vehicle");
         f.replies[1].accept();
         s.poll();
         check(!s.busy() && f.calls.size() == 2 && s.variables().empty() &&
-                  f.errors.find("vehicle 1: land refused: denied") != std::string::npos &&
+                  f.errors.find("[vehicle 1] UNABLE: land: denied") != std::string::npos &&
                   f.errors.find("1 more command was not sent") != std::string::npos,
               "a refusal drops the rest  " + f.errors);
         f.replies.clear();
@@ -276,7 +288,7 @@ void waiting()
         f.replies[0].accept();
         s.poll();
         check(!s.busy() && f.calls.size() == 1 &&
-                  f.errors.find("vehicle 2: it is no longer connected") != std::string::npos,
+                  f.errors.find("[vehicle 2] it is no longer connected") != std::string::npos,
               "a vehicle lost on the way");
     }
     {   // A host that calls back in.
@@ -294,6 +306,142 @@ void waiting()
         s->run("@[1-3] land; rtl");
         check(!s->busy() && f.all_calls() == "land 1", "cancel from inside  " + f.all_calls());
     }
+}
+
+void timed()
+{
+    const auto has = [](const std::string& s, const char* part) { return s.find(part) != std::string::npos; };
+    const auto at  = [](double alt) { return swash::Readings{ alt, 0.0, 0.0, 50.0, true }; };
+    {
+        Fake f;
+        swash::Session s(f.host());
+        s.run("land; wait 8s; rtl");
+        f.clock += 7.9;
+        s.poll();
+        check(s.busy() && f.all_calls() == "land 1" && has(f.out, "Waiting 8 s"), "a time  " + f.out);
+        f.clock += 0.1;
+        s.poll();
+        check(!s.busy() && f.all_calls() == "land 1, rtl 1" && f.errors.empty(), "then goes on");
+    }
+    {   // Every vehicle, at the same moment, and only those named.
+        Fake f;
+        f.readings = { { 1, at(0) }, { 2, at(0) }, { 3, at(0) } };
+        swash::Session s(f.host());
+        s.run("@[2,3] { takeoff 10m; wait until alt > 9m; land }");
+        const auto still = [&](const char* what) { s.poll(); check(s.busy() && f.calls.size() == 2, what); };
+        still("not yet");
+        f.clock += 5;
+        f.readings[2] = at(9.5);
+        still("one of two");
+        f.readings[2] = at(8.5);
+        f.readings[3] = at(9.5);
+        still("each, but not together");
+        f.readings[3] = {};
+        f.readings[2] = at(9.5);
+        still("not known is not there");
+        f.readings[3] = at(9.0);
+        still("9 is not over 9");
+        f.readings[3] = at(9.1);
+        s.poll();
+        check(!s.busy() && f.calls.size() == 4 && has(f.out, "alt > 9m after 5 s"), "all of them  " + f.out);
+    }
+    {   // The usual limit, and one given.
+        Fake f;
+        f.readings = { { 1, at(9.5) }, { 2, at(4) } };
+        swash::Session s(f.host());
+        s.run("@[1,2] wait until alt > 9m; land; wait 5s; rtl");
+        f.clock += 59.9;
+        s.poll();
+        check(s.busy(), "waits 60 s");
+        f.clock += 0.1;
+        s.poll();
+        check(!s.busy() && f.calls.empty() && !has(f.errors, "vehicle 1") &&
+                  has(f.errors, "[vehicle 2] alt > 9m: not so after 60 s. alt is 4.00 m") &&
+                  has(f.errors, "2 more commands were not sent"), "and no longer  " + f.errors);
+        s.run("@2 wait until not armed for 2min");
+        f.clock += 119;
+        s.poll();
+        check(s.busy(), "a limit given");
+        f.clock += 1;
+        s.poll();
+        check(!s.busy() && has(f.errors, "It is armed"), "runs out  " + f.errors);
+        f.readings[2] = {};
+        s.run("@2 wait until not armed for 1s");
+        f.clock += 1;
+        s.poll();
+        check(!s.busy() && has(f.errors, "not known"), "not known is not disarmed either");
+    }
+    {   // Lost, and Ctrl-C.
+        Fake f;
+        swash::Session s(f.host());
+        s.run("@[1,2] wait until alt > 90m; land");
+        f.connected = { 1, 3 };
+        s.poll();
+        check(!s.busy() && f.calls.empty() && has(f.errors, "[vehicle 2] wait until alt > 90m"), "a vehicle lost");
+        s.run("wait until alt > 90m; land");
+        s.cancel();
+        check(!s.busy() && f.calls.empty(), "cancelled");
+        f.clock += 100;
+        s.poll();
+        check(f.calls.empty() && s.run("land") && f.calls.size() == 1, "for good");
+        f.selected.reset();
+        check(s.run("wait 1s") && s.busy(), "a time needs no vehicle");
+        f.clock += 1;
+        s.poll();
+        check(!s.busy(), "and ends");
+    }
+    does("wait until mode guided; land", "land 1");
+    does("wait until not mode loiter; wait until not armed; land", "land 1");
+    does("wait until speed <= 0.5m/s; wait until battery >= 80%; wait until heading < 91deg; land", "land 1");
+    does("d = 5m/s * 1min; param set A (d / 1m)", "set 1 A 300.000000");
+    does("d = 1min + 30s; param set A (d / 1s)", "set 1 A 90.000000");
+    refused("land; wait 8", "A time, such as 8s or 2min, is needed here, not a number");
+    refused("land; wait until battery < 25", "A percentage");
+    refused("land; wait until battery > 120%", "from 0 to 100");
+    refused("m = 5; wait until mode (m)", "mode's name");
+
+    Fake        f;
+    swash::Host h = f.host();
+    h.readings = {};
+    check(!swash::Session(h).run("land; wait until armed") && f.calls.empty(), "a host without readings");
+}
+
+// What the operator reads for each kind of answer, and whether the line goes on.
+void answers()
+{
+    const auto says = [](const char* line, void (*settle)(swash::Pending&), const std::string& out,
+                         const std::string& errors) {
+        Fake f;
+        f.hold = true;
+        swash::Session s(f.host());
+        s.run(line);
+        settle(f.replies.at(0));
+        s.poll();
+        const std::string word = (out + errors).find("WILCO") != std::string::npos    ? "WILCO "
+                                 : (out + errors).find("UNABLE") != std::string::npos ? "UNABLE " : "";
+        check(!s.busy() && f.out == out && f.errors == errors && f.brought_out == word, std::string(line) + "  →  " + f.out + f.errors);
+    };
+    using P = swash::Pending;
+    says("land",       [](P& p) { p.accept(); },               "[vehicle 1] WILCO: land\n", "");
+    says("arm",        [](P& p) { p.accept("armed"); },        "[vehicle 1] WILCO: armed\n", "");
+    says("arm",        [](P& p) { p.refuse("not level"); },    "", "[vehicle 1] UNABLE: arm: not level\n");
+    says("arm",        [](P& p) { p.refuse(""); },             "", "[vehicle 1] UNABLE: arm: no reason given\n");
+    says("land",       [](P& p) { p.fail("no answer"); },      "", "[vehicle 1] land: no answer\n");
+    says("land",       [](P& p) { p = P(); },                  "", "[vehicle 1] land: no answer\n");
+    says("goto up 5",  [](P& p) { p.unacknowledged("sent"); }, "[vehicle 1] sent\n", "");
+    says("report alt", [](P& p) { p.accept("alt 5 m"); },      "[vehicle 1] alt 5 m\n", "");
+    says("report alt", [](P& p) { p.refuse("no"); },           "", "[vehicle 1] report alt: no\n");
+
+    Fake f;
+    f.hold = true;
+    swash::Session s(f.host());
+    s.run("goto up 5; land; rtl");
+    f.replies.at(0).unacknowledged("sent");
+    s.poll();
+    check(f.calls.size() == 2, "goes on after a command that is never acknowledged");
+    f.replies.at(1).fail("no answer");
+    s.poll();
+    check(!s.busy() && f.calls.size() == 2, "and stops after a failure");
 }
 
 void confirming()
@@ -323,7 +471,7 @@ void confirming()
         Fake f;
         f.say_yes = false;
         swash::Session s(f.host());
-        s.run("let h = 5; mode guided; disarm");
+        s.run("h = 5; mode guided; disarm");
         check(!s.busy() && f.calls.empty() && s.variables().empty(), "no drops the whole line");
     }
     {
@@ -352,12 +500,12 @@ void hosts()
 {
     Fake        f;
     swash::Host h;
-    h.print = [&](std::string_view s, swash::Tone t) {
+    h.print = [&](std::string_view s, swash::Tone t, swash::Span) {
         (t == swash::Tone::Error ? f.errors : f.out) += std::string(s) + "\n";
     };
     swash::Session bare(h);
-    check(!bare.run("arm") && bare.run("let h = 5m; vars; vehicles; help") &&
-              f.out.find("let h = 5m") != std::string::npos,
+    check(!bare.run("arm") && bare.run("h = 5m; report vars; report vehicles; help") &&
+              f.out.find("h = 5m") != std::string::npos,
           "a host with nothing but print");
 
     h.vehicles = [] { return std::vector<uint32_t>{ 1 }; };
@@ -379,8 +527,14 @@ void hosts()
         return std::string(mode == "guided" ? "" : "it has no mode called " + mode);
     };
     swash::Session picky(h);
-    check(!picky.run("let m = sideways; land; mode $m") && mode == "sideways" && f.calls.size() == 1,
+    check(!picky.run("m = \"sideways\"; land; mode (m)") && mode == "sideways" && f.calls.size() == 1,
           "unsupported() sees values, and stops the line");
+    f.errors.clear();
+    check(!picky.run("sideways = \"guided\"; mode sideways") &&
+              f.errors.find("write mode (sideways)") != std::string::npos, "a variable taken for a mode");
+    std::string doubling = "t = @[1-2]";
+    for (int i = 0; i < 100; ++i) doubling += "; t = @[t,t]";
+    check(picky.run(doubling), "a group added to itself stays small");
     check(!swash::Session(swash::Host{}).run("arm"), "an empty host");
 }
 
@@ -388,10 +542,11 @@ void hosts()
 void noise()
 {
     static const char* const PIECES[] = {
-        "arm", "disarm", "land", "goto", "north", "nose", "starboard", "alt", "up", "lat", "lon",
-        "takeoff", "mode", "guided", "let", "x", "=", ";", ";", "10", "10m", "5s", "$x", "@2",
-        "@[1-4,6]", "@$x", "@all", "@[1-4000000000]", "param set A 1", "vars", "status",
-        "let x = 5;", "let x = @[1-3];", "goto nose 5", "takeoff 5;", "interlock high;",
+        "arm", "disarm", "land", "goto", "north", "surge", "sway", "heave", "alt", "up", "lat", "lon",
+        "takeoff", "mode", "guided", "x", "x =", "=", "(", ")", "+", "*", "@2 {", "}", ";", ";", "10", "10m", "5s", "-5", "@2",
+        "@[1-4,6]", "@x", "@[x,2]", "@all", "@[1-4000000000]", "param set A 1", "report vars", "report alt",
+        "x = 5;", "x = @[1-3];", "goto surge 5", "takeoff 5;", "interlock high;", "wait 8s;",
+        "wait until alt > 9m;", "wait until alt > 90m;", "wait until not armed for 9s;", "wait", "until", ">", "for",
     };
     std::mt19937 rng(1);
     int          ran = 0;
@@ -414,6 +569,7 @@ void noise()
             }
             for (swash::Pending& r : f.replies)
                 if (rng() % 2) rng() % 9 ? r.accept() : r.refuse("no");
+            f.clock += 5.0;
             s.poll();
         }
         check(!s.busy(), "stuck: " + line);
@@ -431,29 +587,53 @@ int main()
     examples();
     gotos();
     waiting();
+    answers();
+    timed();
     confirming();
     hosts();
 
     does("land", "land 1");
     does("@[6-7,2,1-2] rtl", "rtl 1, rtl 2, rtl 6, rtl 7");
     does("takeoff 100ft", "takeoff 1 30.480000");
-    does("let h = 0.02km; takeoff $h", "takeoff 1 20.000000");
-    does("let t = @[1-2]; let u = @$t; @$u land", "land 1, land 2");
+    does("h = 0.02km; takeoff h", "takeoff 1 20.000000");
+    does("t = @[1-2]; u = @t; @u land", "land 1, land 2");
+    does("h = 10m; takeoff (h * 2 + 5m)", "takeoff 1 25.000000");
+    does("h = 2 + 3 * 4 - 6 / 2; param set A h", "set 1 A 11.000000");
+    does("h = 10 - 4 - 3; param set A -h", "set 1 A -3.000000");
+    does("takeoff (10ft + 1m)", "takeoff 1 4.048000");
+    does("takeoff (5m/s * 4s)", "takeoff 1 20.000000");
+    does("t = 1km / 100m; param set A t", "set 1 A 10.000000");
+    does("t = 100m / 5m/s; v = 60m / t; takeoff (v * 1s)", "takeoff 1 3.000000");
+    does("t = @[1-2]; @[t,4] land", "land 1, land 2, land 4");
+    does("t = @all; @[t,4] { land }",
+         "land 1, land 2, land 3, land 4, land 5, land 6, land 7, land 8, land 9");
+    does("@[2,3] {\n mode guided\n arm; takeoff 5m\n}; land",
+         "mode 2 guided, mode 3 guided, arm 2, arm 3, takeoff 2 5.000000, takeoff 3 5.000000, land 1");
+    does("m = \"loiter\"; mode m; mode (m)", "mode 1 m, mode 1 loiter");
     does("mode altitude hold", "mode 1 altitude hold");
-    does("@3 param set WPNAV_SPEED 500; param get A_B", "set 3 WPNAV_SPEED 500.000000, get 1 A_B");
+    does("@3 param set WPNAV_SPEED 500; report param A_B", "set 3 WPNAV_SPEED 500.000000, 1 report param A_B");
+    does("@[1,2] { report alt; report armed }",
+         "1 report alt, 2 report alt, 1 report armed, 2 report armed");
     does("@2 interlock low; mission pause", "low 2, pause 1");
 
-    refused("land; takeoff $h", "column 15: \"h\" has not been set");
+    refused("land; takeoff h", "column 15: Nothing called \"h\" has been set");
+    refused("h = 5m + 2", "Give both a unit");
+    refused("h = 5m / (1 - 1)", "division by zero");
+    refused("h = 2m * 3m", "Cannot multiply");
+    refused("h = @2 + 1", "not on a group");
+    refused("g = 5; @[1,g] arm", "not a group");
+    refused("@2 { land; takeoff h }", "column 20");
+    refused("@12 { land }", "Vehicle 12 is not connected");
     refused("arm\nland\n@12 arm", "line 3, column 1: Vehicle 12 is not connected");
     refused("@[1-4000000000] arm", "Vehicle 10 is not connected");
-    refused("let t = @[4-1]", "backwards");
+    refused("t = @[4-1]", "backwards");
     refused("takeoff 10s", "not a time");
-    refused("let s = 5m; param set A $s", "without a unit");
-    refused("let s = 5; mode $s", "mode's name");
+    refused("s = 5m; param set A s", "without a unit");
+    refused("s = 5; mode (s)", "mode's name");
     refused("goto north -20", "south");
     refused("goto lat 95 lon 8", "between -90 and 90");
-    refused("help fly", "no command");
-    refused("let h = 5; land; fly", "not a command");
+    refused("help fly", "no help on");
+    refused("h = 5; land; fly", "not a command");
     {
         Fake f;
         f.selected.reset();

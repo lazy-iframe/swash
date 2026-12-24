@@ -39,6 +39,7 @@ std::optional<Unit> unit_of(std::string_view s)
     if (s == "ft")  return Unit::Foot;
     if (s == "m/s") return Unit::MetrePerSecond;
     if (s == "s")   return Unit::Second;
+    if (s == "min") return Unit::Minute;
     if (s == "deg") return Unit::Degree;
     return std::nullopt;
 }
@@ -61,9 +62,7 @@ public:
             const size_t start = pos_;
             try {
                 Token t = next();
-                const bool joins = t.kind == Token::Kind::Equals ||
-                                   t.kind == Token::Kind::Semicolon ||
-                                   t.kind == Token::Kind::Newline;
+                const bool joins = t.kind == Token::Kind::Symbol || t.kind == Token::Kind::Newline;
                 if (!gap && !joins && touchy_)
                     throw Failure{ { start, pos_ }, "A space is needed before " + quoted(start) };
                 touchy_ = !joins;
@@ -75,7 +74,6 @@ public:
                 t.at   = f.at;
                 t.text = std::move(f.message);
                 out_.push_back(std::move(t));
-                while (pos_ < s_.size() && !at_line_end()) ++pos_;
                 touchy_ = false;
             }
         }
@@ -111,22 +109,29 @@ private:
         if (at_line_end()) {
             pos_ += c == '\r' ? 2 : 1;
             t.kind = Token::Kind::Newline;
-        } else if (c == '=') {
+        } else if (c == '<' || c == '>') {
             ++pos_;
-            t.kind = Token::Kind::Equals;
-        } else if (c == ';') {
+            t.kind = Token::Kind::Symbol;
+            t.text = c;
+            if (peek() == '=') {
+                ++pos_;
+                t.text += '=';
+            }
+        } else if (c != '\0' && std::string_view("=;(){}+-*/").find(c) != std::string_view::npos) {
             ++pos_;
-            t.kind = Token::Kind::Semicolon;
+            t.kind = Token::Kind::Symbol;
+            t.text = c;
         } else if (c == '"') {
             t.kind  = Token::Kind::String;
             t.value = string();
         } else if (c == '$') {
-            t.kind  = Token::Kind::Variable;
-            t.value = variable();
+            const size_t start = pos_++;
+            const std::string name = word();
+            throw Failure{ { start, pos_ }, "$ is not used" + (name.empty() ? "" : ": write " + name) };
         } else if (c == '@') {
             t.kind  = Token::Kind::Target;
             t.value = target();
-        } else if (is_digit(c) || (c == '-' && is_digit(peek(1)))) {
+        } else if (is_digit(c)) {
             const Number n = number();
             t.kind  = n.unit == Unit::None ? Token::Kind::Number : Token::Kind::Quantity;
             t.value = n;
@@ -169,21 +174,9 @@ private:
         throw Failure{ { start, pos_ }, "The closing \" is missing" };
     }
 
-    Variable variable()
-    {
-        const size_t start = pos_++;
-        if (!is_letter(peek()) && peek() != '_')
-            throw Failure{ { start, pos_ }, "$ needs a variable's name after it" };
-        Variable v{ word() };
-        if (is_reserved(v.name))
-            throw Failure{ { start, pos_ }, "\"" + v.name + "\" is reserved and cannot be a name" };
-        return v;
-    }
-
     Number number()
     {
         const size_t start = pos_;
-        if (peek() == '-') ++pos_;
         while (is_digit(peek())) ++pos_;
         if (peek() == '.') {
             ++pos_;
@@ -201,13 +194,21 @@ private:
             std::fabs(n.value) >= std::numeric_limits<double>::max())
             throw Failure{ { start, pos_ }, "The number is too large" };
 
+        if (peek() == '%') {
+            ++pos_;
+            n.unit = Unit::Percent;
+            return n;
+        }
         if (!is_letter(peek()) && peek() != '_') return n;
         const size_t unit_at = pos_;
-        while (is_word(peek()) || peek() == '/') ++pos_;
+        while (is_word(peek())) ++pos_;
+        // 10m/s is a speed, but 10m/2 and 10m/span are divisions.
+        if (pos_ == unit_at + 1 && s_[unit_at] == 'm' && peek() == '/' && peek(1) == 's' && !is_word(peek(2)))
+            pos_ += 2;
         const std::optional<Unit> unit = unit_of(s_.substr(unit_at, pos_ - unit_at));
         if (!unit)
             throw Failure{ { unit_at, pos_ },
-                           quoted(unit_at) + " is not a unit. Units are m, km, ft, m/s, s and deg" };
+                           quoted(unit_at) + " is not a unit. Units are m, km, ft, m/s, s, min, deg and %" };
         n.unit = *unit;
         return n;
     }
@@ -229,16 +230,32 @@ private:
         return (uint32_t)n;
     }
 
+    // A group's name, or true for "all".
+    bool group(VehicleList& list)
+    {
+        const size_t      start = pos_;
+        const std::string name  = word();
+        if (lower(name) == "all") return true;
+        if (is_reserved(name) || is_keyword(name))
+            throw Failure{ { start, pos_ }, "\"" + name + "\" cannot be the name of a group" };
+        list.groups.push_back(name);
+        return false;
+    }
+
     Value target()
     {
         const size_t start = pos_++;
-        if (peek() == '$') return variable();
-
-        VehicleList list;
+        VehicleList  list;
         if (peek() == '[') {
             do {
                 ++pos_;   // the "[" or a ","
                 skip_spaces();
+                if (starts_word()) {
+                    const size_t at = pos_;
+                    if (group(list)) throw Failure{ { at, pos_ }, "all goes by itself: @all" };
+                    skip_spaces();
+                    continue;
+                }
                 VehicleRange r;
                 r.first = r.last = vehicle_number();
                 skip_spaces();
@@ -262,13 +279,19 @@ private:
                 throw Failure{ { start, pos_ }, "A list of vehicles needs brackets, such as @[1-4,6]" };
             return list;
         }
-        if (is_letter(peek()) && lower(word()) == "all") {
-            list.all = true;
+        if (starts_word()) {
+            list.all = group(list);
             return list;
         }
-        throw Failure{ { start, pos_ }, "@ needs vehicles after it: @2, @[1-4,6], @all or @$name" };
+        if (peek() == '$') {
+            ++pos_;
+            const std::string name = word();
+            throw Failure{ { start, pos_ }, "$ is not used" + (name.empty() ? "" : ": write @" + name) };
+        }
+        throw Failure{ { start, pos_ }, "@ needs vehicles after it: @2, @[1-4,6], @all or a group, @team" };
     }
 
+    bool starts_word() const { return is_letter(peek()) || peek() == '_'; }
     void skip_spaces() { while (is_blank(peek())) ++pos_; }
 
     std::string_view   s_;
@@ -287,16 +310,33 @@ std::string lower(std::string_view s)
     return out;
 }
 
+template <size_t N>
+static bool one_of(std::string_view word, const std::string_view (&words)[N])
+{
+    const std::string w = lower(word);
+    for (const std::string_view each : words)
+        if (w == each) return true;
+    return false;
+}
+
 bool is_reserved(std::string_view word)
 {
     static constexpr std::string_view RESERVED[] = {
-        "let", "if", "else", "while", "for", "in", "end", "wait", "until",
+        "let", "if", "else", "when", "while", "for", "in", "repeat", "end",
         "def", "return", "and", "or", "not", "true", "false",
     };
-    const std::string w = lower(word);
-    for (const std::string_view r : RESERVED)
-        if (w == r) return true;
-    return false;
+    return one_of(word, RESERVED);
+}
+
+bool is_keyword(std::string_view word)
+{
+    static constexpr std::string_view KEYWORDS[] = {
+        "arm", "disarm", "interlock", "takeoff", "land", "rtl", "mode", "goto", "mission", "param",
+        "help", "all", "report", "status", "vars", "vehicles", "heading", "speed", "battery",
+        "position", "armed", "wait", "until",
+        "north", "south", "east", "west", "surge", "sway", "heave", "lat", "lon", "alt", "up", "down",
+    };
+    return one_of(word, KEYWORDS);
 }
 
 std::vector<Token> lex(std::string_view source) { return Lexer(source).run(); }

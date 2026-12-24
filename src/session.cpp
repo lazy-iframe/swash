@@ -18,7 +18,9 @@
 #include "swash/session.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -37,6 +39,14 @@ struct Session::Impl {
         bool     reported = false;
     };
 
+    // A wait under way.
+    struct Timer {
+        Wait                  wait;
+        std::vector<uint32_t> vehicles;
+        double                since     = 0.0;
+        bool                  announced = false;
+    };
+
     explicit Impl(Host h) : host(std::move(h)) {}
 
     Host                         host;
@@ -46,14 +56,25 @@ struct Session::Impl {
     size_t                 next = 0;
     std::optional<Pending> confirming;
     std::vector<Waiting>   waiting;         // for the command last sent
+    std::optional<Timer>   timer;
     std::string            sent;            // and what it was
+    bool                   asked     = false;   // it was a report
     bool                   failed    = false;
     bool                   busy      = false;
     bool                   cancelled = false;
     bool                   inside    = false;   // a host function may call back in
 
-    void say(const std::string& s)   { if (host.print) host.print(s, Tone::Normal); }
-    void error(const std::string& s) { if (host.print) host.print(s, Tone::Error); }
+    void say(const std::string& s)   { if (host.print) host.print(s, Tone::Normal, {}); }
+    void error(const std::string& s) { if (host.print) host.print(s, Tone::Error, {}); }
+
+    // What a vehicle answered, with its `word`, if any, in front.
+    void answer(uint32_t vehicle, const std::string& word, const std::string& text, Tone tone)
+    {
+        if (!host.print) return;
+        const std::string who = "[vehicle " + std::to_string(vehicle) + "] ";
+        host.print(who + (word.empty() ? "" : word + ": ") + text, tone,
+                   word.empty() ? Span{} : Span{ who.size(), who.size() + word.size() });
+    }
 
     void error(const Error& e, bool script)
     {
@@ -65,6 +86,7 @@ struct Session::Impl {
     {
         steps.clear();
         waiting.clear();
+        timer.reset();
         confirming.reset();
         next = 0;
         failed = cancelled = busy = false;
@@ -74,7 +96,10 @@ struct Session::Impl {
     void stop()
     {
         size_t left = 0;
-        for (size_t i = next; i < steps.size(); ++i) left += std::holds_alternative<Send>(steps[i]);
+        for (size_t i = next; i < steps.size(); ++i) {
+            const Send* s = std::get_if<Send>(&steps[i]);
+            left += s && !std::holds_alternative<Wait>(s->action);
+        }
         finish();
         if (left)
             error(std::to_string(left) + (left == 1 ? " more command was" : " more commands were") +
@@ -130,6 +155,11 @@ struct Session::Impl {
                 waiting.clear();
                 if (cancelled) continue;
             }
+            if (timer) {
+                if (!waited()) return;
+                timer.reset();
+                if (cancelled) continue;
+            }
             if (failed) return stop();
             if (next == steps.size()) return finish();
             const Step step = steps[next++];   // a copy: the host may call back in
@@ -148,27 +178,127 @@ struct Session::Impl {
                 continue;
             }
             w.reported = true;
-            const std::string  who  = "vehicle " + std::to_string(w.vehicle) + ": ";
             const std::string& text = w.reply.text();
+            // WILCO and UNABLE are the vehicle's words, so only for what it said.
             if (w.reply.ok()) {
-                say(who + (text.empty() ? sent + " accepted" : text));
+                answer(w.vehicle, w.reply.wilco() && !asked ? "WILCO" : "", text.empty() ? sent : text,
+                       Tone::Normal);
             } else {
                 failed = true;
-                error(who + sent + " refused: " + (text.empty() ? "no answer" : text));
+                answer(w.vehicle, w.reply.unable() && !asked ? "UNABLE" : "",
+                       sent + ": " + (!text.empty() ? text : w.reply.unable() ? "no reason given" : "no answer"),
+                       Tone::Error);
             }
         }
         return all;
     }
 
-    void execute(const Let& l)  { vars[l.name] = l.value.value; }
+    double now() const
+    {
+        if (host.now) return host.now();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static std::string seconds(double s)
+    {
+        char b[40];
+        std::snprintf(b, sizeof b, s < 10.0 && s != std::floor(s) ? "%.1f s" : "%.0f s", s);
+        return b;
+    }
+
+    // Whether the wait is over, one way or the other.
+    bool waited()
+    {
+        const std::vector<uint32_t> here = connected();
+        for (const uint32_t v : timer->vehicles)
+            if (!std::binary_search(here.begin(), here.end(), v)) {
+                failed = true;
+                answer(v, "", sent + ": it is no longer connected", Tone::Error);
+            }
+        if (failed) return true;
+
+        const double passed = now() - timer->since;
+        const double time   = number(*timer->wait.time);
+        const bool   timeup = passed >= time;
+        if (!timer->wait.until) {
+            if (!timeup && !timer->announced) say("Waiting " + seconds(time));
+            timer->announced = true;
+            return timeup;
+        }
+
+        // All of them at once: one that was there and has left again is not there.
+        const Condition&                              c    = *timer->wait.until;
+        const std::string                             what = to_string(c);
+        std::vector<std::pair<uint32_t, std::string>> not_yet;
+        for (const uint32_t v : timer->vehicles) {
+            std::string is;
+            if (!holds(c, v, is)) not_yet.emplace_back(v, is);
+        }
+        if (not_yet.empty()) {
+            say(what + (timer->announced ? " after " + seconds(passed) : ": already so"));
+            return true;
+        }
+        if (timeup) {
+            failed = true;
+            for (const auto& [v, is] : not_yet)
+                answer(v, "", what + ": not so after " + seconds(time) + ". " + is, Tone::Error);
+            return true;
+        }
+        if (!timer->announced) say("Waiting until " + what + ", for " + seconds(time) + " at most");
+        timer->announced = true;
+        return false;
+    }
+
+    // `is` says how it stands instead. What is not known does not hold, negated or not.
+    bool holds(const Condition& c, uint32_t v, std::string& is) const
+    {
+        if (c.what == Condition::What::Mode) {
+            const std::optional<bool> in = host.in_mode(v, std::get<std::string>(c.value.value));
+            is = !in ? "Its mode is not known" : *in ? "It is still in that mode" : "It is in another mode";
+            return in && *in != c.negated;
+        }
+        const Readings r = host.readings(v);
+        if (c.what == Condition::What::Armed) {
+            is = !r.armed ? "Whether it is armed is not known" : *r.armed ? "It is armed" : "It is disarmed";
+            return r.armed && *r.armed != c.negated;
+        }
+
+        std::optional<double> x;
+        const char*           name = "";
+        const char*           unit = "";
+        switch (c.what) {
+        case Condition::What::Alt:     x = r.height_m;        name = "alt";     unit = " m";   break;
+        case Condition::What::Heading: x = r.heading_deg;     name = "heading"; unit = " deg"; break;
+        case Condition::What::Speed:   x = r.speed_mps;       name = "speed";   unit = " m/s"; break;
+        case Condition::What::Battery: x = r.battery_percent; name = "battery"; unit = "%";    break;
+        default: break;
+        }
+        if (!x || !std::isfinite(*x)) {
+            is = std::string(name) + " is not known";
+            return false;
+        }
+        char b[64];
+        std::snprintf(b, sizeof b, "%s is %.2f%s", name, *x, unit);
+        is = b;
+        const double want = number(c.value);
+        switch (c.compare) {
+        case Condition::Compare::Less:         return *x < want;
+        case Condition::Compare::LessEqual:    return *x <= want;
+        case Condition::Compare::Greater:      return *x > want;
+        case Condition::Compare::GreaterEqual: return *x >= want;
+        }
+        return false;
+    }
+
+    void execute(const Assignment& a) { vars[a.name] = a.value.value; }
     void execute(const Help& h) { say(help_text(h.topic)); }
 
     void execute(const Vars&)
     {
-        if (vars.empty()) return say("No variables. Set one with let h = 10m");
+        if (vars.empty()) return say("No variables. Set one with h = 10m");
         std::string out;
         for (const auto& [name, value] : vars)
-            out += (out.empty() ? "" : "\n") + to_string(Statement{ Let{ name, { value, {} } }, {} });
+            out += (out.empty() ? "" : "\n") + to_string(Statement{ Assignment{ name, { value, {} } }, {} });
         say(out);
     }
 
@@ -192,11 +322,17 @@ struct Session::Impl {
     // To every vehicle or, if one cannot be sent it, to none.
     void execute(const Send& c)
     {
-        sent = to_string(c.action);
-        const std::vector<uint32_t> now = connected();
+        sent  = to_string(c.action);
+        asked = std::holds_alternative<Report>(c.action);
+        const std::vector<uint32_t> here = connected();
         for (const uint32_t v : c.vehicles)
-            if (!std::binary_search(now.begin(), now.end(), v))
+            if (!std::binary_search(here.begin(), here.end(), v))
                 return unsendable(v, "it is no longer connected");
+
+        if (const Wait* w = std::get_if<Wait>(&c.action)) {
+            timer = Timer{ *w, c.vehicles, now(), false };
+            return;
+        }
 
         std::vector<GotoTarget> to;
         if (const Goto* g = std::get_if<Goto>(&c.action)) {
@@ -221,9 +357,9 @@ struct Session::Impl {
                 [&](const SetMode& a)      { return host.set_mode(v, std::get<std::string>(a.name.value)); },
                 [&](const Goto&)           { return host.go_to(v, to[i]); },
                 [&](const Mission& a)      { return a.start ? host.mission_start(v) : host.mission_pause(v); },
-                [&](const ParamGet& a)     { return host.param_get(v, a.name); },
                 [&](const ParamSet& a)     { return host.param_set(v, a.name, number(a.value)); },
-                [&](const Status&)         { return host.status(v); },
+                [&](const Report& a)       { return host.report(v, a); },
+                [&](const Wait&)           { return Pending::accepted(); },   // seen to above
             }, c.action), false });
         }
         waiting = std::move(out);
@@ -232,7 +368,7 @@ struct Session::Impl {
     void unsendable(uint32_t v, const std::string& why)
     {
         failed = true;
-        error("vehicle " + std::to_string(v) + ": " + why + ". \"" + sent + "\" was not sent");
+        error("[vehicle " + std::to_string(v) + "] " + why + ". \"" + sent + "\" was not sent");
     }
 
     static double number(const Operand& o) { return std::get<Number>(o.value).value; }
@@ -268,8 +404,8 @@ struct Session::Impl {
         if (!pose.height_m) return "its height is not known";
         out.height_m = *pose.height_m;
         if (g.vertical)
-            out.height_m += g.vertical->kind == Vertical::Kind::Up ? number(g.vertical->length)
-                                                                   : -number(g.vertical->length);
+            out.height_m += g.vertical->kind == Vertical::Kind::Down ? -number(g.vertical->length)
+                                                                     : number(g.vertical->length);
         return std::isfinite(out.height_m) ? std::string() : "its height is not known";
     }
 };

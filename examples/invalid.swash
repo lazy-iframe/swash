@@ -8,15 +8,25 @@ takeoff 10 m
 # syntax: no height given
 takeoff
 # syntax: "=" missing
-let x 5
+x 5
 # syntax: reserved word as a name
-let while = 5
+while = 5
+# syntax: a command as a name
+land = 5
+# syntax: a direction as a name
+north = 5m
+# syntax: let is not used
+let h = 5m
 # syntax: string not closed
 mode "guided
 # syntax: unknown command
 fly 10
 # syntax: compass and body directions in one goto
-goto north 10 starboard 5
+goto north 10 sway 5
+# syntax: heave belongs to the body frame
+goto north 10 heave 5
+# syntax: surge twice
+goto surge 10 surge 5
 # syntax: north and south are the same axis
 goto north 10 south 5
 # syntax: position and an offset
@@ -40,31 +50,105 @@ goto lat 47.39
 # syntax: vehicle without a command
 @2
 # syntax: variables belong to the console, not to a vehicle
-@2 let h = 5
+@2 h = 5
 # syntax: a variable is a value, never a command
-$h
+h
+# syntax: $ is not used
+takeoff $h
+# syntax: arithmetic needs brackets among a command's words
+takeoff h + 5m
+# syntax: bracket not closed
+takeoff (h + 5m
+# syntax: nothing to add
+h = 5m +
 # syntax: interlock is high or low
 interlock on
 # syntax: a group is used with @
-$team rtl
-# syntax: groups cannot be nested in a list
-@[$team,6] rtl
+team rtl
+# syntax: all goes by itself in a list
+@[all,6] rtl
+# syntax: a block not closed
+@2 { arm; land
+# syntax: an empty block
+@2 { }
+# syntax: a block without vehicles
+{ arm; land }
+# syntax: vehicles inside a block
+@2 { @3 arm }
+# syntax: a variable set inside a block
+@2 { h = 5m; takeoff h }
 # syntax: exponents are not numbers here
 takeoff 1e3
+# syntax: asking starts with report
+status
+# syntax: asking starts with report
+param get WPNAV_SPEED
+# syntax: report what?
+report
+# syntax: nothing of that name to report
+report colour
+# syntax: which parameter?
+report param
+# syntax: variables belong to the console, not to a vehicle
+@2 report vars
+# syntax: something to report as a name
+speed = 5m/s
+# syntax: wait for how long?
+wait
+# syntax: until what?
+wait until
+# syntax: "not" does not go with a comparison
+wait until not alt > 5m
+# syntax: = is for variables
+wait until alt = 5m
+# syntax: one condition only
+wait until alt > 5m and speed < 1m/s
+# syntax: a position cannot be compared
+wait until position > 5
+# syntax: how long at most?
+wait until armed for
+# syntax: for belongs to until
+wait 5s for 5s
 
 # check: range runs backwards
 @[4-1] arm
 # check: a length is needed, not a time
 takeoff 10s
-# check: nothing called $nope has been set
-takeoff $nope
+# check: nothing called nope has been set
+takeoff nope
+# check: text needs quotes
+m = guided
+# check: no group called nope
+@nope land
+# check: a number and a length do not add
+h = 5m + 2
+# check: two lengths do not multiply
+h = 5m * 2m
+# check: division by zero
+h = 5m / 0
+# check: arithmetic on text
+m = "a" + "b"
 # check: a group is not a length
-let team = @[1-4]; takeoff $team
+team = @[1-4]; takeoff team
 # check: a length is not a group
-let h = 5m; @$h arm
+h = 5m; @h arm
 # check: say "south 20" instead
 goto north -20
 # check: latitude out of range
 goto lat 95 lon 8.54
 # check: height must be above 0
 takeoff 0
+# check: a time needs a unit
+wait 8
+# check: a length is not a time
+wait 8m
+# check: a time above 0
+wait 0s
+# check: a height is not a time
+wait until alt > 5s
+# check: a percentage is needed
+wait until battery < 25
+# check: a battery has at most 100%
+wait until battery > 120%
+# check: a speed needs its unit
+wait until speed < 1

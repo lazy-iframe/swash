@@ -37,8 +37,11 @@ namespace swash {
 //     when_acknowledged([reply](bool ok) mutable { ok ? reply.accept() : reply.refuse("denied"); });
 //     return reply;
 //
+// The operator is shown WILCO and UNABLE as the vehicle's own words, so only what
+// it has said may be accept() or refuse(). Silence, and what was never sent, is fail().
+//
 // The first answer counts. If the host lets go of every copy without answering,
-// that is a refusal, so a lost reply cannot hold the session up. Not thread-safe:
+// that is a failure, so a lost reply cannot hold the session up. Not thread-safe:
 // settle it on the thread that calls Session::poll().
 class Pending {
 public:
@@ -47,20 +50,31 @@ public:
     static Pending accepted(std::string text = {}) { Pending p; p.accept(std::move(text)); return p; }
     static Pending refused(std::string reason)     { Pending p; p.refuse(std::move(reason)); return p; }
 
-    // `text`, if any, is shown to the operator: a parameter's value, a status.
+    static Pending failed(std::string reason)      { Pending p; p.fail(std::move(reason)); return p; }
+
+    // The vehicle will do it. "WILCO: " and then `text`, or the command if there is
+    // none. For a report, `text` is what was asked for, and is shown as it is.
     void accept(std::string text = {})   { settle(Answer::Accepted, std::move(text)); }
+    // The vehicle will not. "UNABLE: " and then the command and why.
     void refuse(std::string reason)      { settle(Answer::Refused, std::move(reason)); }
+    // It was sent, and this vehicle never says whether it will. The line goes on.
+    void unacknowledged(std::string text) { settle(Answer::Unacknowledged, std::move(text)); }
+    // Nothing the vehicle said: no answer, no longer connected, not possible to send.
+    void fail(std::string reason)        { settle(Answer::Failed, std::move(reason)); }
 
     bool settled() const               { return state_->answer != Answer::None || state_.use_count() == 1; }
-    bool ok() const                    { return state_->answer == Answer::Accepted; }
+    bool ok() const                    { return is_accepted() || state_->answer == Answer::Unacknowledged; }
+    bool wilco() const                 { return is_accepted(); }
+    bool unable() const                { return state_->answer == Answer::Refused; }
     const std::string& text() const    { return state_->text; }
 
 private:
-    enum class Answer { None, Accepted, Refused };
+    enum class Answer { None, Accepted, Refused, Unacknowledged, Failed };
     struct State {
         Answer      answer = Answer::None;
         std::string text;
     };
+    bool is_accepted() const { return state_->answer == Answer::Accepted; }
     void settle(Answer a, std::string text)
     {
         if (state_->answer != Answer::None) return;
@@ -77,6 +91,15 @@ struct Pose {
     std::optional<Point>  position;
     std::optional<double> heading_deg;   // clockwise from true north
     std::optional<double> height_m;      // above home
+};
+
+// What a wait goes by. Leave out what is not known: a wait for it goes on waiting.
+struct Readings {
+    std::optional<double> height_m;          // above home
+    std::optional<double> heading_deg;
+    std::optional<double> speed_mps;         // over the ground
+    std::optional<double> battery_percent;
+    std::optional<bool>   armed;
 };
 
 struct GotoTarget {
@@ -107,7 +130,11 @@ struct Host {
     std::function<std::vector<Vehicle>()>    vehicles;    // connected now
     std::function<std::optional<Vehicle>()>  selected;    // for a command without a prefix
     std::function<Pose(Vehicle)>             pose;
-    std::function<std::string(Vehicle)>      describe;    // a line for `vehicles`
+    std::function<Readings(Vehicle)>         readings;    // for `wait until`
+    std::function<std::optional<bool>(Vehicle, const std::string& mode)> in_mode;   // the same
+    std::function<double()>                  now;         // seconds, from any start. Without it,
+                                                          // the system's steady clock
+    std::function<std::string(Vehicle)>      describe;    // a line for `report vehicles`
 
     // Why this vehicle can never do this, or empty: no such mode, no interlock. Asked
     // before anything is sent, with variables filled in and lengths in metres. Not
@@ -115,7 +142,8 @@ struct Host {
     std::function<std::string(Vehicle, const Action&)> unsupported;
 
     // ── The operator ──────────────────────────────────────────────────────────
-    std::function<void(std::string_view, Tone)>    print;
+    // `strong` is the part of the text to bring out, a WILCO or UNABLE. Mostly empty.
+    std::function<void(std::string_view, Tone, Span strong)> print;
     std::function<Pending(const Confirmation&)>    confirm;   // accept is yes. Without it,
                                                               // nothing critical is sent
     // ── Commands ──────────────────────────────────────────────────────────────
@@ -129,9 +157,10 @@ struct Host {
     std::function<Pending(Vehicle, const GotoTarget&)>          go_to;
     std::function<Pending(Vehicle)>                             mission_start;
     std::function<Pending(Vehicle)>                             mission_pause;
-    std::function<Pending(Vehicle, const std::string& name)>    param_get;
     std::function<Pending(Vehicle, const std::string& name, double value)> param_set;
-    std::function<Pending(Vehicle)>                             status;
+    // Accept with what was asked for, "alt 10.0 m above home", or with the news that
+    // it is not known.
+    std::function<Pending(Vehicle, const Report&)>              report;
 };
 
 } // namespace swash

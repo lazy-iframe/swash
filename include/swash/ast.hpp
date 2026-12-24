@@ -18,6 +18,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
@@ -36,7 +37,7 @@ struct Span {
 
 // ── Values ────────────────────────────────────────────────────────────────────
 
-enum class Unit { None, Metre, Kilometre, Foot, MetrePerSecond, Second, Degree };
+enum class Unit { None, Metre, Kilometre, Foot, MetrePerSecond, Second, Minute, Degree, Percent };
 
 struct Number {
     double value = 0.0;
@@ -44,7 +45,7 @@ struct Number {
 };
 
 struct Variable {
-    std::string name;   // without the "$"
+    std::string name;
 };
 
 // Vehicles by the numbers the host shows. Kept as ranges, never expanded here:
@@ -53,12 +54,23 @@ struct VehicleRange {
     uint32_t first = 0, last = 0;   // `last` below `first` is for the checks to refuse
 };
 struct VehicleList {
-    bool                      all = false;   // @all, and `ranges` is empty
+    bool                      all = false;   // @all, and the others are empty
     std::vector<VehicleRange> ranges;
+    std::vector<std::string>  groups;        // variables: @team, or in a list @[team,6]
 };
 
-// The string is a "quoted one" or a bare word.
-using Value = std::variant<Number, std::string, Variable, VehicleList>;
+struct Operand;
+
+// Never changed once made, so copies share it.
+struct Arithmetic {
+    enum class Op { Add, Subtract, Multiply, Divide, Negate };
+    Op                             op = Op::Add;
+    std::shared_ptr<const Operand> left, right;   // Negate has only `left`
+};
+
+// Once worked out, only a Number, text or a VehicleList without groups is left. That
+// is all a host or Session::variables() ever sees.
+using Value = std::variant<Number, std::string, Variable, VehicleList, Arithmetic>;
 
 struct Operand {
     Value value;
@@ -75,7 +87,7 @@ struct Land {};
 struct ReturnToLaunch {};
 struct SetMode { Operand name; };
 
-enum class Direction { North, South, East, West, Nose, Tail, Port, Starboard };
+enum class Direction { North, South, East, West };
 struct Offset {
     Direction direction = Direction::North;
     Operand   length;
@@ -83,11 +95,13 @@ struct Offset {
 
 // Offsets from the vehicle. At least one is set.
 struct Compass { std::optional<Offset> north_south, east_west; };
-struct Body    { std::optional<Offset> nose_tail, port_starboard; };
+struct Body    { std::optional<Operand> surge, sway; };   // forward and to the right, or if
+                                                         // negative back and to the left
 struct Position { Operand lat, lon; };
 
 struct Vertical {
-    enum class Kind { Alt, Up, Down };   // above home; from the current height
+    enum class Kind { Alt, Up, Down, Heave };   // above home; the rest from the current
+                                                // height, heave being up or if negative down
     Kind    kind = Kind::Alt;
     Operand length;
 };
@@ -98,27 +112,58 @@ struct Goto {
 };
 
 struct Mission  { bool start = false; };   // false: pause
-struct ParamGet { std::string name; };
 struct ParamSet { std::string name; Operand value; };
-struct Status {};
+
+// Asks, and changes nothing.
+struct Report {
+    enum class What { Status, Alt, Heading, Speed, Battery, Mode, Position, Armed, Param };
+    What        what = What::Status;
+    std::string param;   // Param: which one
+};
+
+// Something a vehicle reports, to be waited for.
+struct Condition {
+    enum class What { Alt, Heading, Speed, Battery, Mode, Armed };
+    enum class Compare { Less, LessEqual, Greater, GreaterEqual };
+    What    what    = What::Armed;
+    Compare compare = Compare::Greater;   // not for Mode and Armed,
+    bool    negated = false;              // which this is for
+    Operand value;                        // none for Armed
+};
+
+// Sends nothing. Holds up the line for `time` or, with `until`, for that at most.
+struct Wait {
+    std::optional<Condition> until;
+    std::optional<Operand>   time;   // the checker fills in the usual limit
+};
 
 using Action = std::variant<Arm, Disarm, Interlock, Takeoff, Land, ReturnToLaunch, SetMode,
-                            Goto, Mission, ParamGet, ParamSet, Status>;
+                            Goto, Mission, ParamSet, Report, Wait>;
 
 // ── Statements ────────────────────────────────────────────────────────────────
 
-struct Let  { std::string name; Operand value; };
+struct Assignment { std::string name; Operand value; };
 struct Help { std::string topic; };   // empty: everything
-struct Vars {};
-struct Vehicles {};
+struct Vars {};       // report vars
+struct Vehicles {};   // report vehicles
 
 struct VehicleCommand {
     std::optional<Operand> target;   // a VehicleList or a Variable; absent: the one on screen
     Action                 action;
 };
 
+// @2 { arm; takeoff 10m }: one after another, each to all of the vehicles.
+struct Block {
+    struct Command {
+        Action action;
+        Span   at;
+    };
+    Operand              target;
+    std::vector<Command> commands;
+};
+
 struct Statement {
-    std::variant<Let, Help, Vars, Vehicles, VehicleCommand> body;
+    std::variant<Assignment, Help, Vars, Vehicles, VehicleCommand, Block> body;
     Span at;
 };
 
@@ -127,6 +172,7 @@ bool is_critical(const Action& action);
 
 // Back to Swash, in one standard spelling. Parsing the result gives the same thing.
 std::string to_string(const Action& action);
+std::string to_string(const Condition& condition);
 std::string to_string(const Statement& statement);
 
 } // namespace swash

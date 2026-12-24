@@ -42,8 +42,8 @@ NorthEast offset_of(const Compass& c)
 
 NorthEast offset_of(const Body& b, double heading_deg)
 {
-    const double f = along(b.nose_tail, Direction::Nose);
-    const double r = along(b.port_starboard, Direction::Starboard);
+    const double f = b.surge ? std::get<Number>(b.surge->value).value : 0.0;
+    const double r = b.sway  ? std::get<Number>(b.sway->value).value  : 0.0;
     const double c = std::cos(heading_deg * DEG), s = std::sin(heading_deg * DEG);
     return { f * c - r * s, f * s + r * c };
 }

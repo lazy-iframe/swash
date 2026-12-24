@@ -26,14 +26,15 @@ namespace swash {
 
 struct Token {
     enum class Kind {
-        Word, Number, Quantity, String, Variable, Target,
-        Equals, Semicolon, Newline,
-        Bad,    // not a token; `text` says why. The rest of its line is skipped
+        Word, Number, Quantity, String, Target,
+        Symbol,   // one of = ; ( ) { } + - * / < > <= >=
+        Newline,
+        Bad,      // not a token; `text` says why
         End,
     };
     Kind        kind = Kind::End;
     Span        at;
-    std::string text;    // a word as written, or a Bad token's message
+    std::string text;    // a word or symbol as written, or a Bad token's message
     Value       value;   // the kinds that carry one
 };
 
@@ -42,6 +43,7 @@ std::vector<Token> lex(std::string_view source);
 
 // ASCII only, whatever the locale: the language's own words are.
 std::string lower(std::string_view s);
-bool        is_reserved(std::string_view word);
+bool        is_reserved(std::string_view word);   // kept back for later versions
+bool        is_keyword(std::string_view word);    // a command or a direction
 
 } // namespace swash

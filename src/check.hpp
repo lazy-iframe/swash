@@ -36,12 +36,15 @@ struct Send {
     Action                action;     // no variables; lengths in metres
 };
 
-using Step = std::variant<Let, Help, Vars, Vehicles, Send>;
+using Step = std::variant<Assignment, Help, Vars, Vehicles, Send>;
 
 struct Plan {
     std::vector<Step>    steps;   // empty if there is an error
     std::optional<Error> error;   // the first
 };
+
+// How long `wait until` waits when the line does not say.
+constexpr double WAIT_LIMIT_S = 60.0;
 
 // Everything that can be known to be wrong before anything is sent.
 Plan check(std::string_view source, const std::vector<Statement>& statements,

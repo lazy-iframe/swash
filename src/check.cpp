@@ -41,7 +41,9 @@ const char* kind_of(const Value& v)
     switch (std::get<Number>(v).unit) {
     case Unit::None:           return "a number";
     case Unit::MetrePerSecond: return "a speed";
-    case Unit::Second:         return "a time";
+    case Unit::Second:
+    case Unit::Minute:         return "a time";
+    case Unit::Percent:        return "a percentage";
     case Unit::Degree:         return "an angle";
     default:                   return "a length";
     }
@@ -56,37 +58,135 @@ public:
             for (const uint32_t v : host.vehicles()) connected_.insert(v);
     }
 
-    Step step(const Statement& s)
+    void step(const Statement& s, std::vector<Step>& out)
     {
-        return std::visit(Overload{
-            [&](const Let& l) -> Step {
-                Let out{ l.name, { value(l.value), l.value.at } };
-                if (const VehicleList* g = std::get_if<VehicleList>(&out.value.value))
-                    ranges_ordered(*g, l.value.at);
-                vars_[out.name] = out.value.value;
-                return out;
+        std::visit(Overload{
+            [&](const Assignment& a) {
+                Assignment done{ a.name, value(a.value) };
+                vars_[done.name] = done.value.value;
+                out.push_back(std::move(done));
             },
-            [&](const Help& h) -> Step {
+            [&](const Help& h) {
                 if (help_text(h.topic).empty())
-                    throw Failure{ s.at, "There is no command called \"" + h.topic + "\"" };
-                return h;
+                    throw Failure{ s.at, "There is no help on \"" + h.topic + "\"" };
+                out.push_back(h);
             },
-            [](const Vars& v) -> Step { return v; },
-            [](const Vehicles& v) -> Step { return v; },
-            [&](const VehicleCommand& c) -> Step { return command(c, s.at); },
+            [&](const Vars& v)           { out.push_back(v); },
+            [&](const Vehicles& v)       { out.push_back(v); },
+            [&](const VehicleCommand& c) {
+                // Time passes without a vehicle.
+                const Wait* w    = std::get_if<Wait>(&c.action);
+                const bool  none = w && !w->until && !c.target;
+                out.push_back(command(none ? std::vector<uint32_t>{} : targets(c.target, s.at), c.action, s.at));
+            },
+            [&](const Block& b) {
+                const std::vector<uint32_t> to = targets(b.target, s.at);
+                for (const Block::Command& c : b.commands) out.push_back(command(to, c.action, c.at));
+            },
         }, s.body);
     }
 
 private:
-    Value value(const Operand& o) const
+    // ── Values ────────────────────────────────────────────────────────────────
+
+    const Value& variable(const std::string& name, Span at) const
     {
-        const Variable* v = std::get_if<Variable>(&o.value);
-        if (!v) return o.value;
-        const auto it = vars_.find(v->name);
+        const auto it = vars_.find(name);
         if (it == vars_.end())
-            throw Failure{ o.at, "\"" + v->name + "\" has not been set. Set it with let " +
-                                 v->name + " = ..." };
+            throw Failure{ at, "Nothing called \"" + name + "\" has been set. Set it with " + name +
+                               " = ..., or put text in quotes" };
         return it->second;
+    }
+
+    // Worked out: no variables, arithmetic or named groups left in it.
+    Operand value(const Operand& o) const
+    {
+        return { std::visit(Overload{
+            [&](const Variable& v)    { return variable(v.name, o.at); },
+            [&](const VehicleList& l) { return Value(vehicles(l, o.at)); },
+            [&](const Arithmetic& a)  { return Value(work_out(a, o.at)); },
+            [](const auto& known)     { return Value(known); },
+        }, o.value), o.at };
+    }
+
+    VehicleList vehicles(const VehicleList& l, Span at) const
+    {
+        ranges_ordered(l, at);
+        VehicleList out{ l.all, l.ranges, {} };
+        for (const std::string& name : l.groups) {
+            const Value&       v = variable(name, at);
+            const VehicleList* g = std::get_if<VehicleList>(&v);
+            if (!g)
+                throw Failure{ at, "\"" + name + "\" is " + kind_of(v) + ", not a group of vehicles" };
+            out.all = out.all || g->all;
+            for (const VehicleRange& r : g->ranges) {
+                // Once each: t = @[t,t] over and over would double it every time.
+                const auto same = [&](const VehicleRange& o) { return o.first == r.first && o.last == r.last; };
+                if (std::none_of(out.ranges.begin(), out.ranges.end(), same)) out.ranges.push_back(r);
+            }
+        }
+        if (out.all) out.ranges.clear();
+        return out;
+    }
+
+    Number number_of(const Operand& o) const
+    {
+        const Value v = value(o).value;
+        if (const Number* n = std::get_if<Number>(&v)) return *n;
+        throw Failure{ o.at, std::string("Arithmetic works on numbers, not on ") + kind_of(v) };
+    }
+
+    static bool is_length(Unit u) { return u == Unit::Metre || u == Unit::Kilometre || u == Unit::Foot; }
+
+    // A length in metres, a time in seconds, and anything else as it is.
+    static Number standard(Number n)
+    {
+        if (n.unit == Unit::Kilometre) return { n.value * 1000.0, Unit::Metre };
+        if (n.unit == Unit::Minute)    return { n.value * 60.0, Unit::Second };
+        if (n.unit == Unit::Foot)      return { n.value * 0.3048, Unit::Metre };
+        return n;
+    }
+
+    Number work_out(const Arithmetic& a, Span at) const
+    {
+        using Op = Arithmetic::Op;
+        Number l = number_of(*a.left);
+        if (a.op == Op::Negate) return { -l.value, l.unit };
+        Number r = number_of(*a.right);
+
+        const auto cannot = [&](const char* what) {
+            return Failure{ at, std::string("Cannot ") + what + " " + kind_of(l) + " and " + kind_of(r) +
+                                (l.unit == Unit::None || r.unit == Unit::None ? ". Give both a unit" : "") };
+        };
+        Number out;
+        if (a.op == Op::Add || a.op == Op::Subtract) {
+            if (l.unit != r.unit) { l = standard(l); r = standard(r); }
+            if (l.unit != r.unit) throw cannot(a.op == Op::Add ? "add" : "subtract");
+            out = { a.op == Op::Add ? l.value + r.value : l.value - r.value, l.unit };
+        } else if (a.op == Op::Multiply) {
+            if (l.unit == Unit::None || r.unit == Unit::None) {
+                out = { l.value * r.value, l.unit == Unit::None ? r.unit : l.unit };
+            } else if (l = standard(l), r = standard(r);
+                       (l.unit == Unit::MetrePerSecond && r.unit == Unit::Second) ||
+                       (l.unit == Unit::Second && r.unit == Unit::MetrePerSecond)) {
+                out = { l.value * r.value, Unit::Metre };
+            } else {
+                throw cannot("multiply");
+            }
+        } else {
+            if (r.value == 0.0) throw Failure{ a.right->at, "This is a division by zero" };
+            if (l.unit != r.unit && r.unit != Unit::None) { l = standard(l); r = standard(r); }
+            if (r.unit == Unit::None)      out = { l.value / r.value, l.unit };
+            else if (l.unit == r.unit)     out = { l.value / r.value, Unit::None };
+            else if (l.unit == Unit::Metre && r.unit == Unit::Second)
+                out = { l.value / r.value, Unit::MetrePerSecond };
+            else if (l.unit == Unit::Metre && r.unit == Unit::MetrePerSecond)
+                out = { l.value / r.value, Unit::Second };
+            else
+                throw Failure{ at, std::string("Cannot divide ") + kind_of(l) + " by " + kind_of(r) };
+        }
+        if (!std::isfinite(out.value)) throw Failure{ at, "The result is too large" };
+        return out;
     }
 
     static void ranges_ordered(const VehicleList& l, Span at)
@@ -108,16 +208,13 @@ private:
             return { *v };
         }
 
-        const Value        v = value(*target);
-        const VehicleList* l = std::get_if<VehicleList>(&v);
-        if (!l)
-            throw Failure{ target->at, std::string("Vehicles are needed here, not ") + kind_of(v) };
+        const Value        v = value(*target).value;
+        const VehicleList* l = &std::get<VehicleList>(v);
         if (l->all) {
             if (connected_.empty()) throw Failure{ target->at, "No vehicle is connected" };
             return { connected_.begin(), connected_.end() };
         }
 
-        ranges_ordered(*l, target->at);
         std::set<uint32_t> out;
         for (const VehicleRange& r : l->ranges) {
             // Along the connected ones, so that a range costs no more than they do.
@@ -136,29 +233,41 @@ private:
 
     Operand metres(const Operand& o) const
     {
-        const Value   v = value(o);
+        const Value   v = value(o).value;
         const Number* n = std::get_if<Number>(&v);
-        double        scale = 0.0;
-        if (n) {
-            switch (n->unit) {
-            case Unit::None: case Unit::Metre: scale = 1.0;    break;
-            case Unit::Kilometre:              scale = 1000.0; break;
-            case Unit::Foot:                   scale = 0.3048; break;
-            default: break;
-            }
-        }
-        if (scale == 0.0)
+        if (!n || (n->unit != Unit::None && !is_length(n->unit)))
             throw Failure{ o.at, std::string("A length is needed here, not ") + kind_of(v) };
-        const double m = n->value * scale;
+        const double m = standard(*n).value;
         if (!std::isfinite(m)) throw Failure{ o.at, "The length is too large" };
         return { Number{ m, Unit::Metre }, o.at };
+    }
+
+    // In `unit`, which has to be written: a bare number could be meant as another.
+    Operand in_unit(const Operand& o, Unit unit, const std::string& needed) const
+    {
+        const Value   v = value(o).value;
+        const Number* n = std::get_if<Number>(&v);
+        if (!n || standard(*n).unit != unit)
+            throw Failure{ o.at, needed + " is needed here, not " + kind_of(v) };
+        const Number out = standard(*n);
+        if (!std::isfinite(out.value)) throw Failure{ o.at, "The number is too large" };
+        return { out, o.at };
+    }
+
+    // The same, for something that never leaves `limit`: past it, a wait has no end.
+    Operand up_to(const Operand& o, Unit unit, double limit, const std::string& needed) const
+    {
+        Operand out = in_unit(o, unit, needed);
+        if (number(out) < 0.0 || number(out) > limit)
+            throw Failure{ o.at, "This is always from 0 to " + std::to_string((int)limit) };
+        return out;
     }
 
     static double number(const Operand& o) { return std::get<Number>(o.value).value; }
 
     Operand plain(const Operand& o) const
     {
-        const Value   v = value(o);
+        const Value   v = value(o).value;
         const Number* n = std::get_if<Number>(&v);
         if (!n || n->unit != Unit::None)
             throw Failure{ o.at, std::string("A number without a unit is needed here, not ") + kind_of(v) };
@@ -185,20 +294,19 @@ private:
 
     void resolve(std::optional<Offset>& o) const
     {
-        static constexpr const char* OPPOSITE[] = { "south", "north", "west", "east",
-                                                    "tail",  "nose",  "starboard", "port" };
+        static constexpr const char* OPPOSITE[] = { "south", "north", "west", "east" };
         if (o) o->length = distance(o->length, OPPOSITE[(int)o->direction]);
     }
 
     // ── Commands ──────────────────────────────────────────────────────────────
 
-    Send command(const VehicleCommand& c, Span at) const
+    Send command(std::vector<uint32_t> vehicles, const Action& action, Span at) const
     {
-        Send out{ targets(c.target, at), c.action };
+        Send out{ std::move(vehicles), action };
 
         // Whether the host can do this at all. A goto may need the pose too.
         const auto need = [&](bool there) {
-            if (!there) throw Failure{ at, "\"" + to_string(c.action) + "\" is not supported here" };
+            if (!there) throw Failure{ at, "\"" + to_string(action) + "\" is not supported here" };
         };
         std::visit(Overload{
             [&](Arm&)            { need((bool)host_.arm); },
@@ -214,16 +322,13 @@ private:
             [&](ReturnToLaunch&) { need((bool)host_.return_to_launch); },
             [&](SetMode& m) {
                 need((bool)host_.set_mode);
-                const Value v = value(m.name);
-                if (!std::holds_alternative<std::string>(v))
-                    throw Failure{ m.name.at, std::string("A mode's name is needed here, not ") + kind_of(v) };
-                m.name.value = v;
+                m.name = mode_name(m.name);
             },
             [&](Goto& g)         { need((bool)host_.go_to); destination(g, at); },
             [&](Mission& m)      { need((bool)(m.start ? host_.mission_start : host_.mission_pause)); },
-            [&](ParamGet&)       { need((bool)host_.param_get); },
             [&](ParamSet& p)     { need((bool)host_.param_set); p.value = plain(p.value); },
-            [&](Status&)         { need((bool)host_.status); },
+            [&](Report&)         { need((bool)host_.report); },
+            [&](Wait& w)         { wait(w, need); },
         }, out.action);
 
         if (is_critical(out.action) && !host_.confirm)
@@ -231,10 +336,47 @@ private:
                                "and there is no way to do that here" };
         if (host_.unsupported)
             for (const uint32_t v : out.vehicles) {
-                const std::string why = host_.unsupported(v, out.action);
-                if (!why.empty()) throw Failure{ at, "Vehicle " + std::to_string(v) + ": " + why };
+                std::string why = host_.unsupported(v, out.action);
+                if (why.empty()) continue;
+                // `mode m` is the mode called m, whatever the variable m holds.
+                const SetMode* m = std::get_if<SetMode>(&action);
+                const Wait*    w = std::get_if<Wait>(&action);
+                const Operand* mode = m ? &m->name : w && w->until ? &w->until->value : nullptr;
+                if (const std::string* name = mode ? std::get_if<std::string>(&mode->value) : nullptr;
+                    name && vars_.count(*name))
+                    why += ". For the variable, write mode (" + *name + ")";
+                throw Failure{ at, "[vehicle " + std::to_string(v) + "] " + why };
             }
         return out;
+    }
+
+    Operand mode_name(const Operand& o) const
+    {
+        Operand out = value(o);
+        if (!std::holds_alternative<std::string>(out.value))
+            throw Failure{ o.at, std::string("A mode's name is needed here, not ") + kind_of(out.value) };
+        return out;
+    }
+
+    template <class Need> void wait(Wait& w, const Need& need) const
+    {
+        if (w.time) {
+            w.time = in_unit(*w.time, Unit::Second, "A time, such as 8s or 2min,");
+            if (number(*w.time) <= 0.0) throw Failure{ w.time->at, "A wait needs a time above 0" };
+        }
+        if (!w.until) return;
+        if (!w.time) w.time = Operand{ Number{ WAIT_LIMIT_S, Unit::Second }, {} };
+
+        Condition& c = *w.until;
+        need((bool)(c.what == Condition::What::Mode ? (bool)host_.in_mode : (bool)host_.readings));
+        switch (c.what) {
+        case Condition::What::Alt:     c.value = metres(c.value); break;
+        case Condition::What::Speed:   c.value = in_unit(c.value, Unit::MetrePerSecond, "A speed, such as 2m/s,"); break;
+        case Condition::What::Battery: c.value = up_to(c.value, Unit::Percent, 100.0, "A percentage, such as 25%,"); break;
+        case Condition::What::Heading: c.value = up_to(c.value, Unit::Degree, 360.0, "An angle, such as 90deg,"); break;
+        case Condition::What::Mode:    c.value = mode_name(c.value); break;
+        case Condition::What::Armed:   break;
+        }
     }
 
     void destination(Goto& g, Span at) const
@@ -243,7 +385,11 @@ private:
         std::visit(Overload{
             [&](std::monostate&) { from_here = true; },
             [&](Compass& c)      { resolve(c.north_south); resolve(c.east_west); from_here = true; },
-            [&](Body& b)         { resolve(b.nose_tail); resolve(b.port_starboard); from_here = true; },
+            [&](Body& b) {
+                if (b.surge) b.surge = metres(*b.surge);
+                if (b.sway)  b.sway  = metres(*b.sway);
+                from_here = true;
+            },
             [&](Position& p) {
                 p.lat = degrees(p.lat, 90.0, "lat");
                 p.lon = degrees(p.lon, 180.0, "lon");
@@ -251,12 +397,10 @@ private:
         }, g.to);
         if (g.vertical) {
             Vertical& v = *g.vertical;
-            if (v.kind == Vertical::Kind::Alt) {
-                v.length = metres(v.length);
-            } else {
-                v.length  = distance(v.length, v.kind == Vertical::Kind::Up ? "down" : "up");
-                from_here = true;
-            }
+            if (v.kind == Vertical::Kind::Up)        v.length = distance(v.length, "down");
+            else if (v.kind == Vertical::Kind::Down) v.length = distance(v.length, "up");
+            else                                     v.length = metres(v.length);
+            if (v.kind != Vertical::Kind::Alt) from_here = true;
         }
         if (from_here && !host_.pose)
             throw Failure{ at, "Where the vehicle is cannot be told here, so only "
@@ -276,7 +420,7 @@ Plan check(std::string_view source, const std::vector<Statement>& statements,
     Plan    plan;
     Checker checker(std::move(variables), host);
     try {
-        for (const Statement& s : statements) plan.steps.push_back(checker.step(s));
+        for (const Statement& s : statements) checker.step(s, plan.steps);
     } catch (Failure& f) {
         plan.steps.clear();
         plan.error = locate(source, f.at, std::move(f.message));
