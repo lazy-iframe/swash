@@ -1,4 +1,5 @@
-# Every line here must parse.
+# Every line here must parse, and the file must run from top to bottom with
+# vehicles 1 to 9 connected.
 
 arm
 disarm
@@ -46,6 +47,7 @@ let turn=90deg
 let where = "Altitude Hold"
 let m = guided
 let h2 = $h
+let x = 500
 @2 goto north 50 alt $h
 mode $m
 param set WPNAV_SPEED $x

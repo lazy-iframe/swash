@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "lexer.hpp"
+#include "locate.hpp"
 
 // One function for each rule of grammar.ebnf that needs one, under the rule's name.
 namespace swash {
@@ -44,7 +45,7 @@ public:
             try {
                 line(result.statements);
             } catch (Failure& f) {
-                result.errors.push_back(located(std::move(f)));
+                result.errors.push_back(locate(source_, f.at, std::move(f.message)));
                 while (!at(Kind::Newline) && !at(Kind::End)) ++i_;
             }
             if (at(Kind::End)) break;
@@ -322,22 +323,6 @@ private:
             return p;
         }
         fail("param takes get or set");
-    }
-
-    Error located(Failure f) const
-    {
-        Error e;
-        e.at      = f.at;
-        e.message = std::move(f.message);
-        for (size_t i = 0; i < f.at.begin && i < source_.size(); ++i) {
-            if (source_[i] == '\n') {
-                ++e.line;
-                e.column = 1;
-            } else if ((source_[i] & 0xC0) != 0x80) {   // the start of a character
-                ++e.column;
-            }
-        }
-        return e;
     }
 
     std::string_view   source_;

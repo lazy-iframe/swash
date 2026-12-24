@@ -20,13 +20,11 @@
 #include <sstream>
 #include <string>
 
+#include "overload.hpp"
 #include "swash/ast.hpp"
 
 namespace swash {
 namespace {
-
-template <class... F> struct Overload : F... { using F::operator()...; };
-template <class... F> Overload(F...) -> Overload<F...>;
 
 // The fewest decimals that read back as the same number: the language has no
 // exponents, so the usual shortest form will not do.

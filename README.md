@@ -5,13 +5,12 @@ of any ground station: the program using it, the **host**, supplies the function
 work. The console of [Free Body Problem](https://github.com/lazy-iframe/freebodyproblem) is its
 first host.
 
-**Draft 2**: commands and variables. The lexer and parser are written. The checks, the host
-interface and running a line are not, so nothing can be sent yet.
+**Draft 2**: commands and variables. `wait`, conditions and loops are reserved for later.
 
 - [grammar.ebnf](grammar.ebnf): the grammar
 - [examples/valid.swash](examples/valid.swash): lines that must parse
 - [examples/invalid.swash](examples/invalid.swash): lines that must be refused
-- [include/swash/](include/swash): the library's interface
+- [include/swash/](include/swash): the library's interface. Start with `host.hpp`
 
 To build and test it, with CMake 3.20 or newer and any C++17 compiler:
 
@@ -35,6 +34,34 @@ let h = 50m
 @[1-4,6-7] rtl
 ```
 
+## Using it from a program
+
+Fill in a `Host` with the functions you have, give it to a `Session`, and call `poll()` once a
+frame:
+
+```cpp
+swash::Host host;
+host.vehicles = [&] { return std::vector<uint32_t>{ 1 }; };
+host.selected = [&] { return std::optional<uint32_t>(1); };
+host.print    = [&](std::string_view text, swash::Tone) { std::cout << text << "\n"; };
+host.land     = [&](uint32_t vehicle) {
+    swash::Pending reply;
+    send_land(vehicle, [reply](bool ok) mutable { ok ? reply.accept() : reply.refuse("denied"); });
+    return reply;   // answered later, when the vehicle has
+};
+
+swash::Session session(host);
+session.run("land");
+while (session.busy()) session.poll();
+```
+
+- A command whose function is missing is refused before anything on its line is sent
+- `arm`, `disarm` and `interlock` also need `confirm`. Without it they are never sent
+- `run()` and `poll()` do not block. `cancel()` is Ctrl-C
+- The host has to answer every `Pending`, with a time limit of its own for a vehicle that says
+  nothing. Letting go of one unanswered counts as a refusal
+- It is all for one thread
+
 What follows is what the grammar cannot say.
 
 ## Vehicles
@@ -50,6 +77,9 @@ What follows is what the grammar cannot say.
 The numbers are the ones the GCS shows, `(2)`, not MAVLink system IDs.
 
 If a listed vehicle is not connected, the command is refused and **no** vehicle is sent it.
+
+Whom a line goes to is settled when it is entered. Selecting another vehicle, or one connecting,
+while the line waits to be confirmed does not change it.
 
 A group holds what was written, not the vehicles of that moment: `let team = @all` means
 whoever is connected when `@$team` is used.
@@ -87,7 +117,8 @@ For `goto nose 10 starboard 5`:
 | 180° | −10 | −5 |
 
 - Position and heading are read once, when the command is sent. Turning afterwards does not
-  move the target. Without a position, or a heading for the body frame, it is refused
+  move the target. Without a position, or a heading for the body frame, it is refused.
+  If one of several vehicles lacks them, none is sent the goto
 - Only heading counts, not pitch or roll: `nose 10` is 10 m over the ground, level
 - With several vehicles, each works from its own position and heading. A compass goto keeps
   a formation's shape; a body goto does not, unless they all point the same way
@@ -122,8 +153,8 @@ them the vehicle keeps its height.
 
 ## Names
 
-Commands and their words can be in any case; units cannot. So can mode and parameter names, which are
-matched against the vehicle's own lists. Variable names are case-sensitive.
+Commands and their words can be in any case. Units and variable names are case-sensitive. Mode
+and parameter names are passed to the host as typed, and matching them is its business.
 
 ## Running a line
 
