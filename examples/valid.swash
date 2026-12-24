@@ -1,0 +1,68 @@
+# Every line here must parse.
+
+arm
+disarm
+interlock high
+@[1-2] interlock low
+takeoff 10
+takeoff 10m
+mode guided; arm; takeoff 32.5ft
+mode altitude hold
+mode "Altitude Hold"
+MODE Guided
+land; rtl;
+status
+
+# Vehicles
+@2 arm
+@all rtl
+@ALL land
+@[3] land
+@[1-4] arm
+@[1-4,6-7,9] takeoff 20m
+@[ 1 - 4, 6 - 7 ] status
+
+# Relative to where the vehicle is, along the compass
+@2 goto north 20 east 10 alt 50
+goto south 20m west 10m
+goto east 10 north 20
+goto north 100ft
+
+# Relative to where the vehicle is and the way it points
+@2 goto nose 10 starboard 5 alt 40
+goto tail 5m port 3m
+goto starboard 5 up 10
+
+# Up and down only, and a position
+goto alt 50
+goto up 5; goto down 5m
+goto alt -10
+goto lat 47.397742 lon -8.545594 alt 50
+
+# Variables
+let h = 25m
+let speed = 5m/s
+let turn=90deg
+let where = "Altitude Hold"
+let m = guided
+let h2 = $h
+@2 goto north 50 alt $h
+mode $m
+param set WPNAV_SPEED $x
+
+# A group of vehicles
+let team = @[1-4]
+let everyone = @all
+let same = @$team
+@$team rtl
+@$team goto north 20
+
+mission start
+mission pause
+param get WPNAV_SPEED
+param set WPNAV_SPEED 500
+vars
+vehicles
+help
+help let
+help goto   # a comment after a command

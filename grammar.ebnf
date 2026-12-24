@@ -1,0 +1,94 @@
+(* Swain Shell (swash), grammar draft 2: commands and variables.
+
+   Notation:  "x"       this text            [ x ]     optional
+              a b       a, then b            { x }     none or more
+              a | b     either               "a".."z"  one character in the range
+              ? x ?     described in words
+
+   UPPER_CASE names are tokens, made by the lexer. lower_case names are rules,
+   followed by the parser. What the grammar cannot say is in README.md. *)
+
+
+(* ── Parser ──────────────────────────────────────────────────────────────── *)
+
+program         = line { NEWLINE line } ;
+line            = [ statement ] { ";" [ statement ] } ;
+
+statement       = assignment
+                | console_command
+                | [ TARGET ] vehicle_command ;
+
+assignment      = "let" WORD "=" value ;
+value           = NUMBER | QUANTITY | STRING | WORD | VARIABLE | TARGET ;
+
+(* About the console itself, so never addressed to a vehicle. *)
+console_command = "help" [ WORD | "let" ]
+                | "vars"
+                | "vehicles" ;
+
+vehicle_command = "arm"
+                | "disarm"
+                | "interlock" ( "high" | "low" )
+                | "takeoff" length
+                | "land"
+                | "rtl"
+                | "mode" mode_name
+                | "goto" destination
+                | "mission" ( "start" | "pause" )
+                | "param" "get" WORD
+                | "param" "set" WORD plain
+                | "status" ;
+
+mode_name       = WORD { WORD } | STRING | VARIABLE ;
+
+(* One frame to a goto: compass, body and position do not mix. *)
+destination     = ( compass | body | position ) [ vertical ]
+                | vertical ;
+
+compass         = north_south [ east_west ]
+                | east_west [ north_south ] ;
+north_south     = ( "north" | "south" ) length ;
+east_west       = ( "east" | "west" ) length ;
+
+body            = nose_tail [ port_starboard ]
+                | port_starboard [ nose_tail ] ;
+nose_tail       = ( "nose" | "tail" ) length ;
+port_starboard  = ( "port" | "starboard" ) length ;
+
+position        = "lat" plain "lon" plain ;
+
+vertical        = ( "alt" | "up" | "down" ) length ;
+
+length          = NUMBER | QUANTITY | VARIABLE ;
+plain           = NUMBER | VARIABLE ;             (* takes no unit *)
+
+
+(* ── Lexer ───────────────────────────────────────────────────────────────── *)
+
+(* The longest token wins. Blanks and comments separate tokens and are dropped.
+   Two tokens need a blank between them unless one is "=", ";" or NEWLINE, so
+   10q is an error, not 10 followed by q. Text in quotes above matches in any
+   case, except a UNIT. *)
+
+TARGET          = "@" ( INTEGER | "all" | VARIABLE | "[" SPAN { "," SPAN } "]" ) ;
+SPAN            = { BLANK } INTEGER { BLANK } [ "-" { BLANK } INTEGER { BLANK } ] ;
+
+VARIABLE        = "$" WORD ;
+QUANTITY        = NUMBER UNIT ;
+NUMBER          = [ "-" ] INTEGER [ "." INTEGER ] ;
+UNIT            = "m" | "km" | "ft" | "m/s" | "s" | "deg" ;
+STRING          = '"' { CHARACTER | "\" ( '"' | "\" ) } '"' ;
+WORD            = ( LETTER | "_" ) { LETTER | DIGIT | "_" } ;    (* not a RESERVED one *)
+
+INTEGER         = DIGIT { DIGIT } ;
+DIGIT           = "0".."9" ;
+LETTER          = "a".."z" | "A".."Z" ;
+CHARACTER       = ? any character except a quote, a backslash or a line end ? ;
+
+NEWLINE         = ? a line end ? ;
+BLANK           = " " | ? a tab ? ;
+COMMENT         = "#" { ? any character except a line end ? } ;
+
+(* Kept back for later versions, so that adding them breaks no script. *)
+RESERVED        = "let" | "if" | "else" | "while" | "for" | "in" | "end" | "wait"
+                | "until" | "def" | "return" | "and" | "or" | "not" | "true" | "false" ;
