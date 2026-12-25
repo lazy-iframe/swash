@@ -22,32 +22,13 @@
 #include <set>
 #include <utility>
 
+#include "evaluate.hpp"
 #include "help.hpp"
 #include "locate.hpp"
 #include "overload.hpp"
 
 namespace swash {
 namespace {
-
-struct Failure {
-    Span        at;
-    std::string message;
-};
-
-const char* kind_of(const Value& v)
-{
-    if (std::holds_alternative<std::string>(v)) return "text";
-    if (std::holds_alternative<VehicleList>(v)) return "a group of vehicles";
-    switch (std::get<Number>(v).unit) {
-    case Unit::None:           return "a number";
-    case Unit::MetrePerSecond: return "a speed";
-    case Unit::Second:
-    case Unit::Minute:         return "a time";
-    case Unit::Percent:        return "a percentage";
-    case Unit::Degree:         return "an angle";
-    default:                   return "a length";
-    }
-}
 
 class Checker {
 public:
@@ -74,19 +55,23 @@ public:
             [&](const Vars& v)           { out.push_back(v); },
             [&](const Vehicles& v)       { out.push_back(v); },
             [&](const VehicleCommand& c) {
-                // Time passes without a vehicle.
-                const Wait* w    = std::get_if<Wait>(&c.action);
-                const bool  none = w && !w->until && !c.target;
-                out.push_back(command(none ? std::vector<uint32_t>{} : targets(c.target, s.at), c.action, s.at));
+                Targets to;
+                if (c.target) to = targets(*c.target);
+                out.push_back(act(to, c.target, c.action, s.at));
             },
             [&](const Block& b) {
-                const std::vector<uint32_t> to = targets(b.target, s.at);
-                for (const Block::Command& c : b.commands) out.push_back(command(to, c.action, c.at));
+                const Targets to = targets(b.target);
+                for (const Command& c : b.commands) out.push_back(act(to, b.target, c.action, c.at));
             },
         }, s.body);
     }
 
+    struct Warning { Span at; std::string message; };
+    const std::vector<Warning>& warnings() const { return warnings_; }
+
 private:
+    using Targets = std::vector<uint32_t>;
+
     // ── Values ────────────────────────────────────────────────────────────────
 
     const Value& variable(const std::string& name, Span at) const
@@ -98,15 +83,200 @@ private:
         return it->second;
     }
 
-    // Worked out: no variables, arithmetic or named groups left in it.
-    Operand value(const Operand& o) const
+    // With variables and named groups filled in, and worked out as far as it can be before
+    // the vehicle's readings are looked at.
+    Operand resolve(const Operand& o) const
     {
         return { std::visit(Overload{
             [&](const Variable& v)    { return variable(v.name, o.at); },
             [&](const VehicleList& l) { return Value(vehicles(l, o.at)); },
-            [&](const Arithmetic& a)  { return Value(work_out(a, o.at)); },
+            [&](const Reading& r) {
+                Reading done{ r.what, {}, {} };
+                if (r.mode) done.mode = std::make_shared<const Operand>(mode_name(*r.mode));
+                if (r.of)   done.of   = std::make_shared<const Operand>(value(*r.of));
+                return Value(done);
+            },
+            [&](const Operation& a) {
+                Operation done{ a.op, std::make_shared<const Operand>(resolve(*a.left)), {} };
+                if (a.right) done.right = std::make_shared<const Operand>(resolve(*a.right));
+                const Operand all{ done, o.at };
+                if (has_reading(all)) {
+                    possible(done);
+                    return all.value;
+                }
+                return evaluate(all, unknown).value;
+            },
             [](const auto& known)     { return Value(known); },
         }, o.value), o.at };
+    }
+
+    // Worked out completely.
+    Operand value(const Operand& o) const
+    {
+        Operand out = resolve(o);
+        if (has_reading(out))
+            throw Failure{ o.at, "What a vehicle reports changes, so it can be shown or waited for, "
+                                 "but not used here" };
+        return out;
+    }
+
+    // A percentage or a heading compared with what it can never be: that wait has no end.
+    static void possible(const Operation& a)
+    {
+        using Op = Operation::Op;
+        if (a.op == Op::Not || a.op == Op::Negate || a.op == Op::Add || a.op == Op::Subtract ||
+            a.op == Op::Multiply || a.op == Op::Divide || a.op == Op::And || a.op == Op::Or)
+            return;
+        const auto check = [](const Operand& reading, const Operand& with) {
+            const Reading* r = std::get_if<Reading>(&reading.value);
+            const Number*  n = std::get_if<Number>(&with.value);
+            if (!r || !n) return;
+            const double limit = r->what == Reading::What::Battery && n->unit == Unit::Percent ? 100.0
+                               : r->what == Reading::What::Heading && n->unit == Unit::Degree  ? 360.0 : 0.0;
+            if (limit > 0.0 && (n->value < 0.0 || n->value > limit))
+                throw Failure{ with.at, "This is always from 0 to " + std::to_string((int)limit) };
+        };
+        check(*a.left, *a.right);
+        check(*a.right, *a.left);
+    }
+
+    // @team alt > alt: the prefix is for both, so each vehicle is compared with itself.
+    // Another one was probably meant. For after address(), when the same vehicle is written the same way.
+    void warn_of_itself(const Operand& o)
+    {
+        using Op = Operation::Op;
+        const Operation* a = std::get_if<Operation>(&o.value);
+        if (!a) return;
+        warn_of_itself(*a->left);
+        if (!a->right) return;
+        warn_of_itself(*a->right);
+        const bool compares = a->op == Op::Equal || a->op == Op::NotEqual || a->op == Op::Less ||
+                              a->op == Op::LessEqual || a->op == Op::Greater || a->op == Op::GreaterEqual;
+        if (compares && has_reading(*a->left) && to_string(*a->left) == to_string(*a->right))
+            warnings_.push_back({ a->right->at, "both sides are \"" + to_string(*a->left) +
+                                                "\" of the same vehicle. If another is meant, add its prefix" });
+    }
+
+    // Whether the host can say what is asked for, of each vehicle it is asked of.
+    void readable(const Operand& o, const Targets& vehicles, Span at)
+    {
+        warn_of_itself(o);
+        for_each_reading(o, [&](const Reading& r) {
+            if (r.what == Reading::What::Mode ? !host_.in_mode : !host_.readings)
+                throw Failure{ at, "\"" + to_string(o) + "\" is not supported here" };
+            const std::optional<uint32_t> one  = vehicle_of(r);
+            const Wait                    asks{ Operand{ Reading{ r.what, r.mode, {} }, {} }, {} };
+            for (const uint32_t v : one ? Targets{ *one } : vehicles) possible_for(v, asks, modes_named(*asks.until), at);
+        });
+    }
+
+    // ── Whose readings ────────────────────────────────────────────────────────
+
+    // The readings of an expression, in the order they are written.
+    static void readings(Operand& o, std::vector<Operand*>& out)
+    {
+        if (std::holds_alternative<Reading>(o.value)) out.push_back(&o);
+        Operation* a = std::get_if<Operation>(&o.value);
+        if (!a) return;
+        // Of its own, to be written to.
+        const auto own = [&](std::shared_ptr<const Operand>& p) {
+            const auto copy = std::make_shared<Operand>(*p);
+            p = copy;
+            readings(*copy, out);
+        };
+        own(a->left);
+        if (a->right) own(a->right);
+    }
+
+    // Settles which vehicles an expression is worked out for. Vehicles in front of the statement,
+    // or the only ones named in it, are for all of it. Where different ones are named, each
+    // reading has to say whose it is: only the first may go by the front of the statement.
+    // After this a reading has one vehicle in front of it, or none. `acts`: the vehicles in front
+    // are to do something as well, so the expression need not be about them.
+    Targets address(Operand& o, const Targets& front, const std::optional<Operand>& front_as, Span at,
+                    bool acts = false)
+    {
+        std::vector<Operand*> all;
+        readings(o, all);
+
+        struct Named { Operand* reading; Targets vehicles; };
+        std::vector<Named> named;
+        for (Operand* r : all) {
+            const Reading& reading = std::get<Reading>(r->value);
+            named.push_back({ r, reading.of ? targets(*reading.of) : Targets{} });
+        }
+        const Targets* first    = front.empty() ? nullptr : &front;
+        std::string      first_as = front.empty() ? "" : to_string(value(*front_as));
+        bool             several  = false;
+        for (const Named& n : named) {
+            if (n.vehicles.empty()) continue;
+            if (first && n.vehicles != *first) several = true;
+            if (!first) {
+                first    = &n.vehicles;
+                first_as = to_string(*std::get<Reading>(n.reading->value).of);
+            }
+        }
+        const auto bare = [](const Named& n) {
+            Reading& r = std::get<Reading>(n.reading->value);
+            r.of = nullptr;
+        };
+        const auto ambiguous = [&](const Named& n) {
+            const std::string name = to_string(*n.reading);
+            return Failure{ n.reading->at, "Ambiguous statement: add a prefix before \"" + name + "\", such as " +
+                                           (first->size() == 1 ? first_as : "@" + std::to_string(first->front())) +
+                                           " " + name };
+        };
+        const auto too_many = [&](const Named& n) {
+            return Failure{ n.reading->at, "Invalid comparison: \"" + to_string(*n.reading) + "\" is " +
+                                           std::to_string(n.vehicles.size()) + " values, and only one can go here" };
+        };
+
+        if (!first) return targets(at);
+        if (!several) {
+            bool seen = !front.empty();
+            for (size_t i = 0; i < named.size(); ++i) {
+                const Named& n = named[i];
+                if (!n.vehicles.empty()) {
+                    seen = true;
+                } else if (!seen) {
+                    // alt > @2 alt: not vehicle 2 with itself.
+                    for (const Named& later : named)
+                        if (later.vehicles.size() > 1) throw too_many(later);
+                    throw Failure{ n.reading->at, "Ambiguous statement: add a prefix before \"" + to_string(*n.reading) + "\"" };
+                } else if (front.empty()) {
+                    const std::string name = to_string(*n.reading);
+                    if (warned_.insert({ at.begin, name }).second)
+                        warnings_.push_back({ n.reading->at, "\"" + name + "\" has no prefix, so " + first_as + " is assumed" });
+                }
+            }
+            const Targets out = *first;
+            for (const Named& n : named) bare(n);
+            return out;
+        }
+
+        // What an expression starts with has the front of the statement straight before it.
+        const Operand* start = &o;
+        while (const Operation* a = std::get_if<Operation>(&start->value)) start = a->left.get();
+        bool front_used = front.empty() || acts;
+        for (const Named& n : named) {
+            if (n.vehicles.empty()) {
+                if (front.empty() || n.reading != start) throw ambiguous(n);
+                front_used = true;
+            } else if (n.vehicles == front) {
+                front_used = true;
+                bare(n);
+            } else if (n.vehicles.size() > 1) {
+                throw too_many(n);
+            }
+        }
+        if (!front_used) throw Failure{ front_as->at, "Nothing here is about " + first_as };
+        const Targets out = *first;
+        for (const Named& n : named) {   // @team, of one vehicle, by its number
+            Reading& r = std::get<Reading>(n.reading->value);
+            if (r.of) r.of = std::make_shared<const Operand>(
+                Operand{ VehicleList{ false, { { n.vehicles[0], n.vehicles[0] } }, {} }, r.of->at });
+        }
+        return out;
     }
 
     VehicleList vehicles(const VehicleList& l, Span at) const
@@ -129,66 +299,6 @@ private:
         return out;
     }
 
-    Number number_of(const Operand& o) const
-    {
-        const Value v = value(o).value;
-        if (const Number* n = std::get_if<Number>(&v)) return *n;
-        throw Failure{ o.at, std::string("Arithmetic works on numbers, not on ") + kind_of(v) };
-    }
-
-    static bool is_length(Unit u) { return u == Unit::Metre || u == Unit::Kilometre || u == Unit::Foot; }
-
-    // A length in metres, a time in seconds, and anything else as it is.
-    static Number standard(Number n)
-    {
-        if (n.unit == Unit::Kilometre) return { n.value * 1000.0, Unit::Metre };
-        if (n.unit == Unit::Minute)    return { n.value * 60.0, Unit::Second };
-        if (n.unit == Unit::Foot)      return { n.value * 0.3048, Unit::Metre };
-        return n;
-    }
-
-    Number work_out(const Arithmetic& a, Span at) const
-    {
-        using Op = Arithmetic::Op;
-        Number l = number_of(*a.left);
-        if (a.op == Op::Negate) return { -l.value, l.unit };
-        Number r = number_of(*a.right);
-
-        const auto cannot = [&](const char* what) {
-            return Failure{ at, std::string("Cannot ") + what + " " + kind_of(l) + " and " + kind_of(r) +
-                                (l.unit == Unit::None || r.unit == Unit::None ? ". Give both a unit" : "") };
-        };
-        Number out;
-        if (a.op == Op::Add || a.op == Op::Subtract) {
-            if (l.unit != r.unit) { l = standard(l); r = standard(r); }
-            if (l.unit != r.unit) throw cannot(a.op == Op::Add ? "add" : "subtract");
-            out = { a.op == Op::Add ? l.value + r.value : l.value - r.value, l.unit };
-        } else if (a.op == Op::Multiply) {
-            if (l.unit == Unit::None || r.unit == Unit::None) {
-                out = { l.value * r.value, l.unit == Unit::None ? r.unit : l.unit };
-            } else if (l = standard(l), r = standard(r);
-                       (l.unit == Unit::MetrePerSecond && r.unit == Unit::Second) ||
-                       (l.unit == Unit::Second && r.unit == Unit::MetrePerSecond)) {
-                out = { l.value * r.value, Unit::Metre };
-            } else {
-                throw cannot("multiply");
-            }
-        } else {
-            if (r.value == 0.0) throw Failure{ a.right->at, "This is a division by zero" };
-            if (l.unit != r.unit && r.unit != Unit::None) { l = standard(l); r = standard(r); }
-            if (r.unit == Unit::None)      out = { l.value / r.value, l.unit };
-            else if (l.unit == r.unit)     out = { l.value / r.value, Unit::None };
-            else if (l.unit == Unit::Metre && r.unit == Unit::Second)
-                out = { l.value / r.value, Unit::MetrePerSecond };
-            else if (l.unit == Unit::Metre && r.unit == Unit::MetrePerSecond)
-                out = { l.value / r.value, Unit::Second };
-            else
-                throw Failure{ at, std::string("Cannot divide ") + kind_of(l) + " by " + kind_of(r) };
-        }
-        if (!std::isfinite(out.value)) throw Failure{ at, "The result is too large" };
-        return out;
-    }
-
     static void ranges_ordered(const VehicleList& l, Span at)
     {
         for (const VehicleRange& r : l.ranges)
@@ -199,19 +309,21 @@ private:
 
     // ── Vehicles ──────────────────────────────────────────────────────────────
 
-    std::vector<uint32_t> targets(const std::optional<Operand>& target, Span statement) const
+    // The one on screen.
+    Targets targets(Span statement) const
     {
-        if (!target) {
-            const std::optional<uint32_t> v = host_.selected ? host_.selected() : std::nullopt;
-            if (!v || !connected_.count(*v))
-                throw Failure{ statement, "No vehicle is selected. Name one, such as @2" };
-            return { *v };
-        }
+        const std::optional<uint32_t> v = host_.selected ? host_.selected() : std::nullopt;
+        if (!v || !connected_.count(*v))
+            throw Failure{ statement, "No vehicle is selected. Name one, such as @2" };
+        return { *v };
+    }
 
-        const Value        v = value(*target).value;
+    Targets targets(const Operand& target) const
+    {
+        const Value        v = value(target).value;
         const VehicleList* l = &std::get<VehicleList>(v);
         if (l->all) {
-            if (connected_.empty()) throw Failure{ target->at, "No vehicle is connected" };
+            if (connected_.empty()) throw Failure{ target.at, "No vehicle is connected" };
             return { connected_.begin(), connected_.end() };
         }
 
@@ -221,7 +333,7 @@ private:
             auto it = connected_.lower_bound(r.first);
             for (uint64_t want = r.first; want <= r.last; ++want, ++it) {
                 if (it == connected_.end() || *it != want)
-                    throw Failure{ target->at, "Vehicle " + std::to_string(want) +
+                    throw Failure{ target.at, "Vehicle " + std::to_string(want) +
                                                " is not connected. Nothing was sent" };
                 out.insert(*it);
             }
@@ -252,15 +364,6 @@ private:
         const Number out = standard(*n);
         if (!std::isfinite(out.value)) throw Failure{ o.at, "The number is too large" };
         return { out, o.at };
-    }
-
-    // The same, for something that never leaves `limit`: past it, a wait has no end.
-    Operand up_to(const Operand& o, Unit unit, double limit, const std::string& needed) const
-    {
-        Operand out = in_unit(o, unit, needed);
-        if (number(out) < 0.0 || number(out) > limit)
-            throw Failure{ o.at, "This is always from 0 to " + std::to_string((int)limit) };
-        return out;
     }
 
     static double number(const Operand& o) { return std::get<Number>(o.value).value; }
@@ -300,9 +403,74 @@ private:
 
     // ── Commands ──────────────────────────────────────────────────────────────
 
-    Send command(std::vector<uint32_t> vehicles, const Action& action, Span at) const
+    // `front` is empty if no vehicles are named in front.
+    Step act(const Targets& front, const std::optional<Operand>& front_as, const Action& action, Span at)
     {
-        Send out{ std::move(vehicles), action };
+        if (const Evaluate* e = std::get_if<Evaluate>(&action)) return show(front, front_as, *e, at);
+        if (const If* f = std::get_if<If>(&action))             return branch(front, front_as, *f, at);
+        return command(front, front_as, action, at);
+    }
+
+    Branch branch(const Targets& front, std::optional<Operand> front_as, const If& f, Span at)
+    {
+        Branch out{ resolve(f.condition), front, {}, {} };
+        if (front.empty()) {
+            // Not a matter to guess at, with commands to send.
+            for_each_reading(out.condition, [&](const Reading& r) {
+                if (r.of)
+                    throw Failure{ at, "Say which vehicles this is for, in front of the if, such as " +
+                                       to_string(*r.of) + " if ..." };
+            });
+            out.vehicles = targets(at);
+            front_as     = Operand{ VehicleList{ false, { { out.vehicles[0], out.vehicles[0] } }, {} }, at };
+        }
+        if (has_reading(out.condition)) {
+            address(out.condition, out.vehicles, front_as, at, true);
+            readable(out.condition, out.vehicles, at);
+        }
+        condition(evaluate(out.condition, unknown), "An if", f.condition.at);
+
+        const auto side = [&](const std::shared_ptr<const Commands>& commands) {
+            Steps steps;
+            if (commands)
+                for (const Command& c : commands->list) steps.list.push_back(act(out.vehicles, front_as, c.action, c.at));
+            return std::make_shared<const Steps>(std::move(steps));
+        };
+        ++in_if_;
+        out.then      = side(f.then);
+        out.otherwise = side(f.otherwise);
+        --in_if_;
+        return out;
+    }
+
+    static void condition(const Result& r, const char* what, Span at)
+    {
+        if (!std::holds_alternative<Boolean>(r.value))
+            throw Failure{ at, std::string(what) + " needs something true or false, such as alt > 9m, not " + kind_of(r.value) };
+    }
+
+    Show show(const Targets& front, const std::optional<Operand>& front_as, const Evaluate& e, Span at)
+    {
+        const Variable* v = std::get_if<Variable>(&e.value.value);
+        if (v && !vars_.count(v->name))
+            throw Failure{ at, "\"" + v->name + "\" is not a command, and nothing called that has been set" };
+        Show out{ resolve(e.value), {} };
+        if (has_reading(out.value)) {
+            out.vehicles = address(out.value, front, front_as, at);
+            readable(out.value, out.vehicles, at);
+        } else if (!front.empty() && !in_if_) {
+            throw Failure{ at, "Nothing here is about a vehicle, so it takes no prefix" };
+        }
+        evaluate(out.value, unknown);   // for mistakes in it
+        return out;
+    }
+
+    Send command(const Targets& front, const std::optional<Operand>& front_as, const Action& action, Span at)
+    {
+        Send        out{ front, action };
+        const Wait* waits = std::get_if<Wait>(&action);
+        // Time passes without a vehicle, and `until` may name its own.
+        if (front.empty() && !waits) out.vehicles = targets(at);
 
         // Whether the host can do this at all. A goto may need the pose too.
         const auto need = [&](bool there) {
@@ -328,26 +496,35 @@ private:
             [&](Mission& m)      { need((bool)(m.start ? host_.mission_start : host_.mission_pause)); },
             [&](ParamSet& p)     { need((bool)host_.param_set); p.value = plain(p.value); },
             [&](Report&)         { need((bool)host_.report); },
-            [&](Wait& w)         { wait(w, need); },
+            [&](Wait& w)         { wait(w, out.vehicles, front_as, at); },
+            [](Evaluate&)        {},   // see show()
+            [](If&)              {},   // and branch()
         }, out.action);
 
         if (is_critical(out.action) && !host_.confirm)
             throw Failure{ at, "\"" + to_string(out.action) + "\" has to be confirmed, "
                                "and there is no way to do that here" };
-        if (host_.unsupported)
-            for (const uint32_t v : out.vehicles) {
-                std::string why = host_.unsupported(v, out.action);
-                if (why.empty()) continue;
-                // `mode m` is the mode called m, whatever the variable m holds.
-                const SetMode* m = std::get_if<SetMode>(&action);
-                const Wait*    w = std::get_if<Wait>(&action);
-                const Operand* mode = m ? &m->name : w && w->until ? &w->until->value : nullptr;
-                if (const std::string* name = mode ? std::get_if<std::string>(&mode->value) : nullptr;
-                    name && vars_.count(*name))
-                    why += ". For the variable, write mode (" + *name + ")";
-                throw Failure{ at, "[vehicle " + std::to_string(v) + "] " + why };
-            }
+        if (!waits || !waits->until) {   // seen to by readable()
+            // `mode m` is the mode called m, whatever the variable m holds.
+            const SetMode*     m    = std::get_if<SetMode>(&action);
+            const std::string* name = m ? std::get_if<std::string>(&m->name.value) : nullptr;
+            for (const uint32_t v : out.vehicles)
+                possible_for(v, out.action, name ? std::vector<std::string>{ *name } : std::vector<std::string>{}, at);
+        }
         return out;
+    }
+
+    // Whether this vehicle can ever do it. `modes` are those named in it.
+    void possible_for(uint32_t v, const Action& action, const std::vector<std::string>& modes, Span at) const
+    {
+        std::string why = host_.unsupported ? host_.unsupported(v, action) : std::string();
+        if (why.empty()) return;
+        for (const std::string& name : modes)
+            if (vars_.count(name)) {
+                why += ". For the variable, write mode (" + name + ")";
+                break;
+            }
+        throw Failure{ at, "[vehicle " + std::to_string(v) + "] " + why };
     }
 
     Operand mode_name(const Operand& o) const
@@ -358,7 +535,7 @@ private:
         return out;
     }
 
-    template <class Need> void wait(Wait& w, const Need& need) const
+    void wait(Wait& w, Targets& vehicles, const std::optional<Operand>& front_as, Span at)
     {
         if (w.time) {
             w.time = in_unit(*w.time, Unit::Second, "A time, such as 8s or 2min,");
@@ -367,16 +544,17 @@ private:
         if (!w.until) return;
         if (!w.time) w.time = Operand{ Number{ WAIT_LIMIT_S, Unit::Second }, {} };
 
-        Condition& c = *w.until;
-        need((bool)(c.what == Condition::What::Mode ? (bool)host_.in_mode : (bool)host_.readings));
-        switch (c.what) {
-        case Condition::What::Alt:     c.value = metres(c.value); break;
-        case Condition::What::Speed:   c.value = in_unit(c.value, Unit::MetrePerSecond, "A speed, such as 2m/s,"); break;
-        case Condition::What::Battery: c.value = up_to(c.value, Unit::Percent, 100.0, "A percentage, such as 25%,"); break;
-        case Condition::What::Heading: c.value = up_to(c.value, Unit::Degree, 360.0, "An angle, such as 90deg,"); break;
-        case Condition::What::Mode:    c.value = mode_name(c.value); break;
-        case Condition::What::Armed:   break;
+        const Span where = w.until->at;
+        w.until = resolve(*w.until);
+        if (has_reading(*w.until)) {
+            vehicles = address(*w.until, vehicles, front_as, at);
+            readable(*w.until, vehicles, at);
         }
+        // Known already, with no reading in it or one that makes no difference: "armed or true".
+        const Result kind = evaluate(*w.until, unknown);
+        if (kind.known)
+            throw Failure{ where, "This never changes. Wait for something the vehicle reports, such as alt > 9m" };
+        condition(kind, "A wait", where);
     }
 
     void destination(Goto& g, Span at) const
@@ -410,6 +588,9 @@ private:
     std::map<std::string, Value> vars_;
     const Host&                  host_;
     std::set<uint32_t>           connected_;
+    std::vector<Warning>         warnings_;
+    int                          in_if_ = 0;
+    std::set<std::pair<size_t, std::string>> warned_;   // once for each name in a statement
 };
 
 } // namespace
@@ -421,6 +602,7 @@ Plan check(std::string_view source, const std::vector<Statement>& statements,
     Checker checker(std::move(variables), host);
     try {
         for (const Statement& s : statements) checker.step(s, plan.steps);
+        for (const Checker::Warning& w : checker.warnings()) plan.warnings.push_back(locate(source, w.at, w.message));
     } catch (Failure& f) {
         plan.steps.clear();
         plan.error = locate(source, f.at, std::move(f.message));

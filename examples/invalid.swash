@@ -51,8 +51,6 @@ goto lat 47.39
 @2
 # syntax: variables belong to the console, not to a vehicle
 @2 h = 5
-# syntax: a variable is a value, never a command
-h
 # syntax: $ is not used
 takeoff $h
 # syntax: arithmetic needs brackets among a command's words
@@ -97,12 +95,56 @@ speed = 5m/s
 wait
 # syntax: until what?
 wait until
-# syntax: "not" does not go with a comparison
-wait until not alt > 5m
 # syntax: = is for variables
 wait until alt = 5m
-# syntax: one condition only
-wait until alt > 5m and speed < 1m/s
+# syntax: if what?
+if { land }
+# syntax: then what?
+if alt > 5m
+# syntax: braces are needed
+if alt > 5m land
+# syntax: nothing in it
+if alt > 5m { }
+# syntax: = does not compare
+if d = 5 { land }
+# syntax: else without its if
+else { land }
+# syntax: else what?
+if armed { land } else rtl
+# syntax: vehicles go in front
+if armed { @2 land }
+# syntax: variables are set before
+if armed { h = 5 }
+# syntax: = does not compare
+(4) = 5
+# syntax: two values to a comparison
+1 < 2 < 3
+# syntax: nothing to compare with
+4 ==
+# syntax: not what?
+not
+# syntax: "not" after an operator needs brackets
+true == not false
+# syntax: vehicles go in front of a reading, not of brackets
+alt > 5m and @2 (alt > 5m)
+# syntax: not goes first
+armed and @2 not armed
+# syntax: a value of the language's own
+true = 5
+# syntax: a mode is named, not compared
+wait until mode == guided
+# syntax: compared with what?
+wait until alt ==
+# syntax: and what?
+wait until alt > 5m and
+# syntax: nothing before it
+or true
+# syntax: it is written and
+true && false
+# syntax: commands are separated by ;
+land and rtl
+# syntax: a word of the language
+and = 5
 # syntax: a position cannot be compared
 wait until position > 5
 # syntax: how long at most?
@@ -116,6 +158,22 @@ wait 5s for 5s
 takeoff 10s
 # check: nothing called nope has been set
 takeoff nope
+# check: neither a command nor a variable
+nope
+# check: a number is not a length
+5m == 5
+# check: a number is not true or false
+true == 1
+# check: only numbers have an order
+"a" < "b"
+# check: text is neither true nor false
+not "a"
+# check: no arithmetic on true and false
+true + 1
+# check: groups are not compared
+(@2) == @2
+# check: a length is needed
+takeoff (5m > 2m)
 # check: text needs quotes
 m = guided
 # check: no group called nope
@@ -144,6 +202,40 @@ wait 8
 wait 8m
 # check: a time above 0
 wait 0s
+# check: this never changes
+wait until 5m > 2m
+# check: nor does this
+wait until armed or true
+# check: a second comparison is needed
+wait until heading == 90deg or 180deg
+# check: land which one?
+if @1 alt > 5m { land }
+# check: a height is no condition
+if alt { land }
+# check: nor is a number
+if 4 { land }
+# check: both sides are checked
+if armed { land } else { takeoff nope }
+# check: nothing in it is about a vehicle
+@2 4 + 2
+# check: nor in a block
+@2 { 4 + 2 }
+# check: whose armed?
+@1 alt > @2 alt + 5m and armed
+# check: a group has no one height
+alt > @[2,3] alt
+# check: whose alt?
+alt > @2 alt
+# check: a variable does not keep what changes
+x = @2 alt
+# check: numbers are not conditions
+4 and 5
+# check: a height is neither true nor false
+wait until alt
+# check: a reading changes, so a command cannot use it
+takeoff (alt + 5m)
+# check: nor can a variable keep it
+h2 = alt
 # check: a height is not a time
 wait until alt > 5s
 # check: a percentage is needed

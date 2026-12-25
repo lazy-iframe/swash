@@ -66,6 +66,55 @@ ratio = far/h
 takeoff (h + 5m)
 goto north (far / 2) east 10 alt (h - 5m)
 
+# Expressions
+4+2
+(4*2)
+not 4
+!4
+d = 5
+d
+!d
+d == 5
+true
+false
+d != 5
+not d == 5
+h > 10m
+h >= 1000ft
+(d < 6) == true
+m == "guided"
+high = h > 20m
+d > 1 and d < 9
+high or d == 5
+TRUE And not FALSE
+alt
+alt > 5m
+not armed
+(mode guided)
+
+# If
+if alt > 5m { land }
+@[1-3] if battery < 30% { rtl } else { goto north 20 }
+@[1-3] if alt > 90m { land } else if not armed { arm; takeoff 5m } else { report status }
+@[1,2] { report alt; if (mode guided) { land }; report mode }
+@2 if @1 battery < 20% and @1 armed { takeoff 10m }
+if d == 5 { d; if armed { rtl } }
+help if
+
+# Of other vehicles: a prefix is for all of the expression
+@1 alt
+@1 alt > 5m and armed
+@[1-3] alt > 5m
+@[1,2] { alt; not armed; (mode guided) }
+@1 (mode guided)
+@1 alt > @2 alt - 5m
+@[1,2] alt > @3 alt - 5m
+@1 wait until alt > @2 alt - 5m
+wait until @1 alt > 5m and @2 alt > 5m
+wait until @1 alt > 5m and not armed   # @1 is assumed, with a warning
+not high
+-d + 2
+
 # Waiting
 wait 1s
 @2 wait 0.05min
@@ -76,6 +125,18 @@ wait until alt > 9m
 @team_a { wait until speed < 1m/s; land }
 wait until battery > 20% for 2min
 wait until heading <= 360deg for pause_time
+wait until heading == 90deg
+@2 wait until alt==(h - 15m) for 90s
+wait until alt > 9m and speed < 1m/s for 30s
+wait until mode guided and not armed
+wait until heading == 270deg or heading == 90deg
+wait until alt > 90m or (battery > 20% and not armed)
+wait until not alt > 90m
+wait until alt != 90m
+wait until alt > h - 20m
+wait until (battery > 20%) == true
+wait until alt - 5m > 2m
+wait until not (armed == true)
 wait until not armed
 wait until mode guided for 5s
 wait until not mode "Altitude Hold"

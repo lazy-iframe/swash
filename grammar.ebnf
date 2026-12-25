@@ -1,4 +1,4 @@
-(* Swain Shell (swash), grammar draft 5: commands, reports, waits, variables and arithmetic.
+(* Swain Shell (swash), grammar draft 7: commands, reports, waits, variables, expressions and if.
 
    Notation:  "x"       this text            [ x ]     optional
               a b       a, then b            { x }     none or more
@@ -15,16 +15,28 @@ program         = line { NEWLINE line } ;
 line            = [ statement ] { ";" [ statement ] } ;
 
 statement       = assignment
+                | [ TARGET ] expression
                 | console_command
                 | [ TARGET ] vehicle_command
+                | [ TARGET ] if
                 | block ;
 
 assignment      = NAME "=" value ;
 
+(* Shows what it comes to. One that starts with a NAME or a reported word goes on with an operator or ends
+   there, or else it is a mistyped command. After a TARGET a NAME cannot be all of it. *)
+expression      = value ;
+
 (* Each command to all of the vehicles, one after another. *)
-block           = TARGET "{" { separator } vehicle_command
-                             { separator { separator } vehicle_command }
-                             { separator } "}" ;
+block           = TARGET braces ;
+braces          = "{" { separator } step
+                      { separator { separator } step }
+                      { separator } "}" ;
+step            = vehicle_command | expression | if ;
+
+(* For each vehicle by itself. Line ends may come before the "else". *)
+if              = "if" value braces [ { NEWLINE } "else" ( if | braces ) ] ;
+
 separator       = ";" | NEWLINE ;
 
 (* About the console itself, so never addressed to a vehicle. *)
@@ -41,20 +53,16 @@ vehicle_command = "arm"
                 | "goto" destination
                 | "mission" ( "start" | "pause" )
                 | "param" "set" WORD plain
-                | "report" reading
-                | "wait" ( amount | "until" condition [ "for" amount ] ) ;
+                | "report" report_of
+                | "wait" ( amount | "until" value [ "for" amount ] ) ;
 
 (* Asks, and changes nothing. *)
-reading         = "status" | "alt" | "heading" | "speed" | "battery" | "mode"
+report_of       = "status" | "alt" | "heading" | "speed" | "battery" | "mode"
                 | "position" | "armed"
                 | "param" WORD ;
 
 (* Words here are the mode's own name. A variable goes in brackets: mode (m). *)
 mode_name       = WORD { WORD } | STRING | "(" value ")" ;
-
-condition       = [ "not" ] ( "armed" | "mode" mode_name )
-                | ( "alt" | "speed" | "battery" | "heading" )
-                  ( "<" | "<=" | ">" | ">=" ) amount ;
 
 (* One frame to a goto: compass, body and position do not mix. *)
 destination     = ( compass | position ) [ vertical ]
@@ -83,18 +91,31 @@ length          = amount ;
 amount          = [ "-" ] ( NUMBER | QUANTITY | NAME | "(" value ")" ) ;
 plain           = [ "-" ] ( NUMBER | NAME | "(" value ")" ) ;    (* takes no unit *)
 
-value           = product { ( "+" | "-" ) product } ;
+value           = both { "or" both } ;
+both            = condition { "and" condition } ;
+condition       = "not" condition
+                | sum [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) sum ] ;
+sum             = product { ( "+" | "-" ) product } ;
 product         = factor { ( "*" | "/" ) factor } ;
-factor          = "-" factor
+factor          = ( "-" | "!" ) factor
+                | "true" | "false" | [ TARGET ] reported
                 | NUMBER | QUANTITY | STRING | NAME | TARGET
                 | "(" value ")" ;
+
+
+(* What the vehicle reports. A TARGET in front of the statement is for all of it, and so is
+   the only one named inside. If different ones are named, each reading needs its own, though
+   the one that starts the statement can go by the TARGET in front. A statement cannot start with this "mode", which would be
+   the command. *)
+reported        = "alt" | "speed" | "battery" | "heading" | "armed"
+                | "mode" mode_name ;
 
 
 (* ── Lexer ───────────────────────────────────────────────────────────────── *)
 
 (* The longest token wins. Blanks and comments separate tokens and are dropped.
    Two tokens need a blank between them unless one is NEWLINE or one of
-   = ; ( ) { } + - * / < > <= >=  so 10q is an error, not 10 followed by q. A "-" or "," may
+   = ; ( ) { } + - * / < > <= >= ! == !=  so 10q is an error, not 10 followed by q. A "-" or "," may
    not touch the number in @2: a list is @[1-4], so @1-4 is an error. Text in quotes
    above matches in any case, except a UNIT. *)
 
@@ -117,7 +138,7 @@ NEWLINE         = ? a line end ? ;
 BLANK           = " " | ? a tab ? ;
 COMMENT         = "#" { ? any character except a line end ? } ;
 
-(* Kept back for later versions, so that adding them breaks no script. *)
+(* Words of expressions and if, and others kept back so that adding them breaks no script. *)
 RESERVED        = "let" | "if" | "else" | "when" | "while" | "for" | "in" | "repeat"
                 | "end" | "def" | "return" | "and" | "or" | "not"
                 | "true" | "false" ;

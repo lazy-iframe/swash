@@ -27,7 +27,7 @@ namespace swash {
 struct Token {
     enum class Kind {
         Word, Number, Quantity, String, Target,
-        Symbol,   // one of = ; ( ) { } + - * / < > <= >=
+        Symbol,   // one of = ; ( ) { } + - * / < > <= >= ! == !=
         Newline,
         Bad,      // not a token; `text` says why
         End,

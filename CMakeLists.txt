@@ -4,6 +4,7 @@ project(swash LANGUAGES CXX)
 
 add_library(swash STATIC
     src/check.cpp
+    src/evaluate.cpp
     src/geo.cpp
     src/help.cpp
     src/lexer.cpp

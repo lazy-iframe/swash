@@ -109,7 +109,7 @@ private:
         if (at_line_end()) {
             pos_ += c == '\r' ? 2 : 1;
             t.kind = Token::Kind::Newline;
-        } else if (c == '<' || c == '>') {
+        } else if (c == '<' || c == '>' || c == '=' || c == '!') {
             ++pos_;
             t.kind = Token::Kind::Symbol;
             t.text = c;
@@ -117,10 +117,13 @@ private:
                 ++pos_;
                 t.text += '=';
             }
-        } else if (c != '\0' && std::string_view("=;(){}+-*/").find(c) != std::string_view::npos) {
+        } else if (c != '\0' && std::string_view(";(){}+-*/").find(c) != std::string_view::npos) {
             ++pos_;
             t.kind = Token::Kind::Symbol;
             t.text = c;
+        } else if ((c == '&' || c == '|') && peek(1) == c) {
+            pos_ += 2;
+            throw Failure{ { pos_ - 2, pos_ }, c == '&' ? "Write and, not &&" : "Write or, not ||" };
         } else if (c == '"') {
             t.kind  = Token::Kind::String;
             t.value = string();

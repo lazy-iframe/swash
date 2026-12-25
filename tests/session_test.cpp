@@ -393,10 +393,42 @@ void timed()
     does("wait until mode guided; land", "land 1");
     does("wait until not mode loiter; wait until not armed; land", "land 1");
     does("wait until speed <= 0.5m/s; wait until battery >= 80%; wait until heading < 91deg; land", "land 1");
+    does("wait until alt == 10m; wait until speed == 0.5m/s; wait until battery == 80%; "
+         "wait until heading == 90deg; land", "land 1");
+    {   // Equal is to the precision of a report, and headings go round.
+        using R = swash::Readings;
+        const auto so = [](const char* condition, std::optional<double> R::*what, double is) {
+            Fake f;
+            f.readings[1].*what = is;
+            swash::Session s(f.host());
+            check(s.run(std::string("wait until ") + condition), std::string("runs: ") + condition);
+            return !s.busy();
+        };
+        check(so("alt == 10m", &R::height_m, 10.04) && so("alt == 10m", &R::height_m, 9.96), "alt near enough");
+        check(!so("alt == 10m", &R::height_m, 10.06) && !so("alt == 10m", &R::height_m, 9.94), "alt too far off");
+        check(!so("alt == 10m", &R::speed_mps, 10.0), "what is not known equals nothing");
+        check(so("alt == -2m", &R::height_m, -2.0), "below home");
+        check(so("heading == 0deg", &R::heading_deg, 359.8) && so("heading == 360deg", &R::heading_deg, 0.2), "round north");
+        check(!so("heading == 0deg", &R::heading_deg, 180.0) && !so("heading == 0deg", &R::heading_deg, 359.0), "not north");
+        check(so("speed == 0m/s", &R::speed_mps, 0.04) && !so("speed == 0m/s", &R::speed_mps, 0.06), "at rest");
+        check(!so("battery == 25%", &R::battery_percent, 26.0), "another percentage");
+    }
+    refused("land; wait until heading == 5m", "an angle and a length");
     does("d = 5m/s * 1min; param set A (d / 1m)", "set 1 A 300.000000");
     does("d = 1min + 30s; param set A (d / 1s)", "set 1 A 90.000000");
+    does("wait until not alt > 90m; wait until alt != 90m; wait until 9 < alt; land", "land 1");
+    does("h = 4m; wait until alt > h + 5m; wait until alt / 2 == 5m; wait until alt / 1m == 10; land", "land 1");
+    does("wait until (mode loiter) == armed; wait until !armed; land", "land 1");
+    refused("land; wait until armed == nope", "Nothing called");
+    refused("land; wait until 5m > 2m", "never changes");
+    refused("ok = true; wait until ok", "never changes");
+    refused("land; wait until alt", "true or false, such as alt > 9m, not a length");
+    refused("land; wait until alt > 5s", "a length and a time");
+    refused("land; wait until -10% < battery", "from 0 to 100");
+    refused("land; h = alt", "not used here");
+    refused("land; takeoff (alt + 5m)", "not used here");
     refused("land; wait 8", "A time, such as 8s or 2min, is needed here, not a number");
-    refused("land; wait until battery < 25", "A percentage");
+    refused("land; wait until battery < 25", "Give both a unit");
     refused("land; wait until battery > 120%", "from 0 to 100");
     refused("m = 5; wait until mode (m)", "mode's name");
 
@@ -496,6 +528,333 @@ void confirming()
     }
 }
 
+// What an expression comes to, as it is shown.
+void expressions()
+{
+    const auto shows = [](const std::string& line, const std::string& expected) {
+        Fake           f;
+        swash::Session s(f.host());
+        const bool     ran = s.run(line);
+        check(ran && !s.busy() && f.errors.empty() && f.calls.empty() && f.out == expected + "\n",
+              line + "  →  " + f.out + f.errors);
+    };
+    shows("4+2", "6");
+    shows("(4*2)", "8");
+    shows("not 4", "false");
+    shows("!4", "false");
+    shows("d = 5; d", "5");
+    shows("d = 5; !d", "false");
+    shows("d = 5; d == 5", "true");
+    shows("d = 5; d != 5", "false");
+    shows("true", "true");
+    shows("false", "false");
+
+    shows("not 0", "true");
+    shows("!0m", "true");
+    shows("!!4", "true");
+    shows("d = 5; not d == 5", "false");
+    shows("d = 0; !d == true", "true");      // ! is of d alone
+    shows("1 + 2 * 3 == 7", "true");
+    shows("1 < 2; 2 <= 2; 1 > 2; 2 >= 3", "true\ntrue\nfalse\nfalse");
+    shows("(1 < 2) == (3 < 4)", "true");
+    shows("1km == 1000m; 2min > 90s; 10ft < 3m", "true\ntrue\nfalse");
+    shows("0.1 + 0.2 == 0.3; 0.1 + 0.2 <= 0.3; 0.1 + 0.2 > 0.3", "true\ntrue\nfalse");
+    shows("1 == 1.000001", "false");
+    shows("\"a\" == \"a\"; \"a\" != \"A\"", "true\ntrue");
+    shows("ok = 5m > 2m; ok; not ok", "true\nfalse");
+    shows("ok = 1 == 2; report vars", "ok = false");
+    shows("0.1 + 0.2; 10ft + 1m; 1234567890123 + 0; 0 * -5; 1 / 3", "0.3\n4.048m\n1234567890123\n0\n0.333333333333333");
+    shows("\"a b\"", "\"a b\"");
+
+    shows("true and true; true and false; false or true; false or false", "true\nfalse\ntrue\nfalse");
+    shows("true or true and false; (true or true) and false", "true\nfalse");
+    shows("not true or true; not (true or true)", "true\nfalse");
+    shows("d = 5; d > 1 and d < 9; ok = d == 4 or d == 5; ok", "true\ntrue");
+    refused("4 and 5", "column 1: and goes between things that are true or false, not a number");
+    refused("false and \"a\"", "not text");          // though the left settles it
+    refused("true or 1 / 0 == 1", "division by zero");
+    refused("wait until heading == 90deg or 180deg", "column 32: or goes between");
+    refused("wait until armed or true", "never changes");
+    refused("wait until alt > 5m and false", "never changes");
+    refused("wait until armed and 5m > 5s", "a length and a time");
+    does("wait until alt > 9m and speed < 1m/s and not armed; land", "land 1");
+    does("wait until alt > 90m or mode guided; land", "land 1");
+    {   // One side can settle it when the other is not known, or cannot be worked out.
+        const auto of = [](const std::string& line, const swash::Readings& r) {
+            Fake f;
+            f.readings[1] = r;
+            swash::Session s(f.host());
+            s.run(line);
+            return f.out + f.errors;
+        };
+        swash::Readings r;
+        r.armed = true;
+        check(of("alt > 5m or armed", r) == "[vehicle 1] true\n", "true or unknown");
+        check(of("armed or alt > 5m", r) == "[vehicle 1] true\n", "either way round");
+        check(of("not armed and alt > 5m", r) == "[vehicle 1] false\n", "false and unknown");
+        check(of("armed and alt > 5m", r).find("alt is not known") != std::string::npos, "true and unknown");
+        check(of("not armed or alt > 5m", r).find("alt is not known") != std::string::npos, "false or unknown");
+        r.height_m = 0.0;
+        check(of("alt > 0m and 5m / alt > 1", r) == "[vehicle 1] false\n", "the right is not worked out");
+        Fake f;
+        f.readings[1] = r;
+        swash::Session s(f.host());
+        s.run("wait until alt > 9m and not armed for 5s; land");
+        f.readings[1].height_m = 10.0;
+        s.poll();
+        check(s.busy(), "one is not both");
+        f.clock += 5;
+        s.poll();
+        check(!s.busy() && f.calls.empty() && f.errors.find("not so after 5 s. alt is 10.00 m. It is armed") != std::string::npos,
+              "says how both stand  " + f.errors);
+    }
+
+    // With readings: of the vehicle on screen, as they are when the turn comes.
+    shows("alt", "[vehicle 1] 10m");
+    shows("alt > 5m", "[vehicle 1] true");
+    shows("alt == 10; alt + 1ft", "[vehicle 1] true\n[vehicle 1] 10.3m");
+    shows("not armed", "[vehicle 1] true");
+    shows("(mode guided); not mode guided", "[vehicle 1] true\n[vehicle 1] false");
+    shows("battery / 2", "[vehicle 1] 40%");
+    {
+        Fake f;
+        f.readings[1] = {};
+        swash::Session s(f.host());
+        check(s.run("alt > 5m; not armed; land") && f.errors.empty() && f.calls.size() == 1 &&
+                  f.out.find("alt is not known\n[vehicle 1] Whether it is armed is not known\n") != std::string::npos,
+              "not known, and the line goes on  " + f.out + f.errors);
+        f.readings[1].height_m = 0.0;
+        check(s.run("5m / alt") && f.errors.find("division by zero") != std::string::npos, "a reading of 0");
+        check(s.run("wait until 5m / alt > 1 for 1s") && s.busy(), "which a wait outlasts");
+        f.readings[1].height_m = 2.0;
+        s.poll();
+        check(!s.busy(), "until it is another");
+        f.readings[1].height_m = 12.300000190734863;
+        f.out.clear();
+        check(s.run("wait 1s; alt") && s.busy() && f.out.find("12") == std::string::npos, "not looked at yet");
+        f.readings[1].height_m = 15.0;
+        f.clock += 1;
+        s.poll();
+        check(f.out.find("[vehicle 1] 15m\n") != std::string::npos, "looked at in its turn  " + f.out);
+        f.readings[1].height_m = 12.300000190734863;
+        check(s.run("alt") && f.out.find("12.3m\n") != std::string::npos, "to two decimals");
+        f.selected.reset();
+        check(!s.run("alt") && s.run("4 + 2"), "only readings need a vehicle");
+    }
+
+    refused("land; fly", "column 7: \"fly\" is not a command, and nothing called that has been set");
+    refused("fly == 5", "Nothing called \"fly\"");
+    refused("5m == 5", "Cannot compare a length and a number. Give both a unit");
+    refused("5m < 5s", "Cannot compare a length and a time");
+    refused("true == 1", "Cannot compare true or false and a number");
+    refused("true < false", "Only numbers have an order");
+    refused("not \"a\"", "not on text");
+    refused("true + 1", "Arithmetic works on numbers");
+    refused("land; takeoff (5m > 2m)", "A length is needed here, not true or false");
+    refused("land; 1 / 0", "division by zero");
+
+    swash::Host h;   // needs no vehicles, nor anything of the host
+    check(swash::Session(h).run("4 + 2 == 6"), "a host with nothing");
+}
+
+// Whose readings an expression goes by.
+void prefixes()
+{
+    const auto at = [](double height, bool armed) { return swash::Readings{ height, 90.0, 0.5, 80.0, armed }; };
+    Fake three;
+    three.readings = { { 1, at(10, true) }, { 2, at(2, false) }, { 3, at(20, true) } };
+    three.selected = 3;
+    const auto prints = [&](const std::string& line, const std::string& expected) {
+        Fake           f = three;
+        swash::Session s(f.host());
+        const bool     ran = s.run(line);
+        check(ran && f.errors.empty() && f.calls.empty() && f.out == expected, line + "  →  " + f.out + f.errors);
+    };
+    const auto no = [&](const std::string& line, const std::string& part) { refused(line, part, three); };
+
+    prints("@1 alt", "[vehicle 1] 10m\n");
+    prints("@1 alt; alt", "[vehicle 1] 10m\n[vehicle 3] 20m\n");      // until the ;
+    prints("@1 alt\nalt", "[vehicle 1] 10m\n[vehicle 3] 20m\n");      // or the line end
+    prints("@[1-3] alt > 5m and armed", "[vehicle 1] true\n[vehicle 2] false\n[vehicle 3] true\n");
+    prints("t = @[1,2]; @t armed", "[vehicle 1] true\n[vehicle 2] false\n");
+    prints("@[1,2] { alt; not armed }", "[vehicle 1] 10m\n[vehicle 2] 2m\n[vehicle 1] false\n[vehicle 2] true\n");
+    prints("@1 (mode guided)", "[vehicle 1] true\n");
+    prints("h = 5m; @2 h < alt", "[vehicle 2] false\n");
+
+    // Between vehicles, each reading with its own.
+    prints("@1 alt > @2 alt", "true\n");      // of both
+    prints("@1 alt - @2 alt", "8m\n");
+    prints("@[1,2] alt > @3 alt - 12m", "[vehicle 1] true\n[vehicle 2] false\n");
+    prints("@1 alt > @2 alt + 5m and @1 armed", "true\n");
+    prints("@1 alt > 5m and @1 armed", "[vehicle 1] true\n");
+    prints("t = @[2]; @1 armed and not @t armed", "true\n");
+    no("@1 alt > @2 alt + 5m and armed", "column 26: Ambiguous statement: add a prefix before \"armed\", such as @1 armed");
+    no("@1 5m < alt and @2 armed", "before \"alt\"");
+    no("@1 5m < @2 alt", "Nothing here is about @1");
+    no("alt > @2 alt", "column 1: Ambiguous statement: add a prefix before \"alt\"");
+    refused("alt > @2 alt", "before \"alt\"\n", three);   // and not "such as @2 alt"
+    const std::string itself = "Warning: both sides are \"alt\" of the same vehicle. If another is meant, add its prefix\n";
+    prints("t = @[1,2]; @t alt > alt", "column 22: " + itself + "[vehicle 1] false\n[vehicle 2] false\n");
+    prints("alt == alt", "column 8: " + itself + "[vehicle 3] true\n");
+    prints("@1 alt > @1 alt", "column 10: " + itself + "[vehicle 1] false\n");
+    prints("wait until alt == alt", "column 19: " + itself + "alt == alt: already so\n");
+    prints("@3 if @1 alt > @1 alt { land }",
+           "column 16: Warning: both sides are \"@1 alt\" of the same vehicle. If another is meant, add its prefix\n"
+           "[vehicle 3] if @1 alt > @1 alt: false\n");
+    no("wait until armed and @1 alt - 1m < @1 alt - 1m", "before \"armed\"");
+    prints("@1 alt > @1 alt - 5m and @1 alt < @3 alt", "true\n");
+    no("alt > @[2,3] alt", "column 7: Invalid comparison: \"@[2,3] alt\" is 2 values");
+    no("@1 alt > @[2,3] alt", "Invalid comparison");
+    no("wait until @[1,2] alt > @3 alt", "Invalid comparison");
+    no("land; @2 4 + 2", "Nothing here is about a vehicle");
+    no("h = 5; @2 { land; h == 5 }", "Nothing here is about a vehicle");
+    no("land; @1 alt > @12 alt", "column 16: Vehicle 12 is not connected");
+    no("x = @1 alt", "not used here");
+    no("h = 5; @1 armed and @h armed", "not a group");
+    no("@1 alt == @2 speed", "a length and a speed");
+    no("wait until @2 battery < 200%", "from 0 to 100");
+
+    // One prefix, though not in front: it is assumed for what follows, and that is said.
+    prints("wait until @1 alt > 5m and armed",
+           "column 28: Warning: \"armed\" has no prefix, so @1 is assumed\nalt > 5m and armed: already so\n");
+    prints("(@1 alt) > 5m and armed and armed",
+           "column 19: Warning: \"armed\" has no prefix, so @1 is assumed\n[vehicle 1] true\n");
+    prints("wait until @[1,3] alt > 5m", "alt > 5m: already so\n");
+    no("wait until armed and @1 alt > 5m", "before \"armed\"");
+    no("wait until @1 alt > @2 alt and armed", "before \"armed\"");
+    no("wait until @1 alt > 5m and armed; nope", "nothing called that");
+    {
+        Fake f = three;
+        f.selected.reset();
+        swash::Session s(f.host());
+        check(s.run("@1 alt") && s.run("wait until @1 alt > @2 alt") && !s.busy(), "no vehicle on screen needed  " + f.errors);
+        s.run("wait until @1 alt < @2 alt and @2 armed for 5s; @1 land");
+        f.readings[2].height_m = 11.0;
+        s.poll();
+        check(s.busy(), "one of two");
+        f.clock += 5;
+        s.poll();
+        check(!s.busy() && f.calls.empty() &&
+                  f.errors.find("@1 alt is 10.00 m. @2 alt is 11.00 m. Vehicle 2 is disarmed") != std::string::npos,
+              "says how each stands  " + f.errors);
+        s.run("wait until @1 alt < @2 alt and @2 armed; @1 land");
+        f.readings[2].armed = true;
+        s.poll();
+        check(!s.busy() && f.all_calls() == "land 1", "goes on");
+        f.errors.clear();
+        s.run("@1 wait until alt > @2 alt; @1 land");
+        check(s.busy(), "waits");
+        f.connected = { 1, 3 };
+        s.poll();
+        check(!s.busy() && f.calls.size() == 1 && f.errors.find("[vehicle 2] ") != std::string::npos,
+              "the other one lost  " + f.errors);
+    }
+    {   // Each vehicle is asked about its own modes only.
+        Fake        f = three;
+        swash::Host h = f.host();
+        h.unsupported = [](uint32_t v, const swash::Action& a) {
+            const auto* w = std::get_if<swash::Wait>(&a);
+            for (const std::string& m : w && w->until ? modes_named(*w->until) : std::vector<std::string>{})
+                if (m != (v == 1 ? "loiter" : "hold")) return "it has no mode " + m;
+            return std::string();
+        };
+        swash::Session s(h);
+        check(s.run("@1 (mode loiter) or @2 mode hold") && f.errors.empty(), "modes of each  " + f.errors);
+        check(!s.run("@[1,2] (mode hold)") && f.errors.find("[vehicle 1] it has no mode hold") != std::string::npos, "or not");
+    }
+}
+
+void ifs()
+{
+    const auto at = [](double height, double battery, bool armed) {
+        return swash::Readings{ height, 90.0, 0.5, battery, armed };
+    };
+    Fake three;
+    three.readings = { { 1, at(10, 80, true) }, { 2, at(2, 20, false) }, { 3, at(20, 25, true) } };
+    const auto sends = [&](const std::string& line, const std::string& calls) {
+        Fake           f = three;
+        swash::Session s(f.host());
+        const bool     ran = s.run(line);
+        check(ran && !s.busy() && f.errors.empty() && f.all_calls() == calls, line + "  →  " + f.all_calls() + "  " + f.errors);
+        return f.out;
+    };
+    const auto no = [&](const std::string& line, const std::string& part) { refused(line, part, three); };
+
+    check(sends("@[1-3] if battery < 30% { rtl }", "rtl 2, rtl 3").find(
+              "[vehicle 1] if battery < 30%: false\n[vehicle 2] if battery < 30%: true\n") == 0, "says how it went");
+    sends("@[1-3] if battery < 30% { rtl } else { land }; land", "rtl 2, rtl 3, land 1, land 1");
+    sends("@[1-3] if alt > 15m { land } else if armed { rtl } else { disarm }", "land 3, rtl 1, disarm 2");
+    sends("@[1-3] if armed { if alt > 15m { land }; rtl }", "land 3, rtl 1, rtl 3");
+    sends("@[1,2] { land; if armed { rtl }; land }", "land 1, land 2, rtl 1, land 1, land 2");
+    sends("if alt > 5m { land }", "land 1");
+    sends("if alt > 50m { land }", "");
+    sends("d = 5; if d == 5 { land } else { rtl }", "land 1");
+    sends("d = 4; if d == 5 { land } else { rtl }", "rtl 1");
+    check(sends("d = 5; if d == 5 { d + 1 } else { d }", "") == "6\n", "a value inside");
+    check(sends("@[1,2] if armed { alt } else { battery }", "").find("[vehicle 1] 10m\n[vehicle 2] 20%\n") != std::string::npos,
+          "of those it is for");
+    sends("@3 if @1 battery > 50% { land }", "land 3");
+    sends("@[2,3] if @1 armed and @2 alt < 5m { land }", "land 2, land 3");
+    sends("@[1-3] if armed { wait until alt > 5m; land }", "land 1, land 3");   // not held up by 2
+
+    no("if @1 alt > 5m { land }", "in front of the if, such as @1 if");
+    no("@3 if @1 armed and alt > 5m { land }", "Ambiguous statement: add a prefix before \"alt\"");
+    no("if alt { land }", "An if needs something true or false");
+    no("land; if 4 { land }", "not a number");
+    no("land; if armed { land } else { takeoff nope }", "Nothing called");
+    no("land; if armed { nope }", "nothing called that");
+    no("land; if battery < 200% { land }", "from 0 to 100");
+    no("land; @[1,12] if armed { land }", "Vehicle 12");
+
+    {   // Not known is neither side, for any of them.
+        Fake f = three;
+        f.readings[2] = {};
+        swash::Session s(f.host());
+        s.run("@[1,2] if battery < 30% { rtl } else { land }; land");
+        check(!s.busy() && f.calls.empty() &&
+                  f.errors.find("[vehicle 2] if battery < 30%: battery is not known. Nothing in it was sent") != std::string::npos &&
+                  f.errors.find("1 more command was not sent") != std::string::npos, "not known  " + f.errors);
+    }
+    {   // Decided in its turn, and by then one may have gone.
+        Fake f = three;
+        swash::Session s(f.host());
+        s.run("wait 1s; @[1,2] if alt > 5m { land }");
+        f.readings[2].height_m = 9.0;
+        f.clock += 1;
+        s.poll();
+        check(!s.busy() && f.all_calls() == "land 1, land 2", "in its turn  " + f.all_calls());
+        f.calls.clear();
+        s.run("wait 1s; @[1,2] if alt > 5m { land }");
+        f.connected = { 1, 3 };
+        f.clock += 1;
+        s.poll();
+        check(!s.busy() && f.calls.empty() && f.errors.find("[vehicle 2] if alt > 5m: it is no longer connected") != std::string::npos,
+              "one lost  " + f.errors);
+    }
+    {   // A refusal on one side ends the line, the other side with it.
+        Fake f = three;
+        f.refuse = "rtl 2";
+        swash::Session s(f.host());
+        s.run("@[1-3] if battery < 30% { rtl } else { land }; land");
+        check(!s.busy() && f.all_calls() == "rtl 2, rtl 3" && f.errors.find("2 more commands") != std::string::npos,
+              "refused  " + f.all_calls() + f.errors);
+    }
+    {   // Asked about once, at the start, and saying it may not come to that.
+        Fake f = three;
+        swash::Session s(f.host());
+        s.run("@[1,2] if alt > 5m { if armed { disarm } } else { arm }");
+        check(f.asked.size() == 1 && f.asked[0].items.size() == 2 &&
+                  f.asked[0].items[0].action == "disarm, only if alt > 5m and armed" &&
+                  f.asked[0].items[1].action == "arm, only if not alt > 5m" &&
+                  f.all_calls() == "disarm 1, arm 2", "confirmed  " + f.all_calls());
+        f = three;
+        f.say_yes = false;
+        swash::Session t(f.host());
+        t.run("land; if armed { disarm }");
+        check(!t.busy() && f.calls.empty(), "or not");
+    }
+}
+
 void hosts()
 {
     Fake        f;
@@ -532,6 +891,19 @@ void hosts()
     f.errors.clear();
     check(!picky.run("sideways = \"guided\"; mode sideways") &&
               f.errors.find("write mode (sideways)") != std::string::npos, "a variable taken for a mode");
+    h.in_mode = [](uint32_t, const std::string&) { return std::optional<bool>(true); };
+    h.unsupported = [](uint32_t, const swash::Action& a) {
+        const auto* w = std::get_if<swash::Wait>(&a);
+        const std::vector<std::string> modes = w && w->until ? modes_named(*w->until) : std::vector<std::string>{};
+        for (const std::string& m : modes)
+            if (m != "guided") return "it has no mode called " + m;
+        return std::string();
+    };
+    swash::Session asks(h);
+    f.errors.clear();
+    check(!asks.run("wait until not mode sideways") &&
+              !asks.run("(mode sideways)") && asks.run("(mode guided)"), "modes in expressions");
+    check(!asks.run("alt") && f.errors.find("\"alt\" is not supported here") != std::string::npos, "nor readings");
     std::string doubling = "t = @[1-2]";
     for (int i = 0; i < 100; ++i) doubling += "; t = @[t,t]";
     check(picky.run(doubling), "a group added to itself stays small");
@@ -545,7 +917,7 @@ void noise()
         "arm", "disarm", "land", "goto", "north", "surge", "sway", "heave", "alt", "up", "lat", "lon",
         "takeoff", "mode", "guided", "x", "x =", "=", "(", ")", "+", "*", "@2 {", "}", ";", ";", "10", "10m", "5s", "-5", "@2",
         "@[1-4,6]", "@x", "@[x,2]", "@all", "@[1-4000000000]", "param set A 1", "report vars", "report alt",
-        "x = 5;", "x = @[1-3];", "goto surge 5", "takeoff 5;", "interlock high;", "wait 8s;",
+        "x = 5;", "x = true;", "x ==", "!=", "!", "not", "true", "<", "x = @[1-3];", "goto surge 5", "takeoff 5;", "interlock high;", "wait 8s;", "alt", "armed", "@2 alt", "@[1,2] armed", "if armed { land }", "@[1,2] if alt > 5m {", "}", "else {", "-", "/", "wait until not", "and", "or",
         "wait until alt > 9m;", "wait until alt > 90m;", "wait until not armed for 9s;", "wait", "until", ">", "for",
     };
     std::mt19937 rng(1);
@@ -591,6 +963,9 @@ int main()
     timed();
     confirming();
     hosts();
+    expressions();
+    prefixes();
+    ifs();
 
     does("land", "land 1");
     does("@[6-7,2,1-2] rtl", "rtl 1, rtl 2, rtl 6, rtl 7");

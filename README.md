@@ -5,7 +5,7 @@ of any ground station: the program using it, the **host**, supplies the function
 work. The console of [Free Body Problem](https://github.com/lazy-iframe/freebodyproblem) is its
 first host.
 
-**Draft 5**: commands, reports, waits, variables and arithmetic. `if` and loops are reserved for later.
+**Draft 7**: commands, reports, waits, variables, expressions and `if`. Loops are reserved for later.
 
 - [grammar.ebnf](grammar.ebnf): the grammar
 - [examples/valid.swash](examples/valid.swash): lines that must parse
@@ -93,8 +93,8 @@ whoever is connected when `@team` is used.
 
 A prefix is for one command: in `@2 land; report alt`, the height is that of the vehicle on screen. Braces
 make it cover several, on one line or many: `@2 { mode guided; arm; takeoff 10m }`. Each command
-goes to all of the vehicles, and waits for all of them to accept the one before. Vehicles cannot
-be named, nor variables set, inside the braces.
+goes to all of the vehicles, and waits for all of them to accept the one before. A step
+inside the braces cannot start with a prefix of its own, nor set a variable.
 
 ## Reports
 
@@ -208,6 +208,72 @@ For `goto surge 10 sway 5`:
 - `speed * time` is a length, `length / time` a speed, `length / speed` a time, and
   `length / length` a bare number. Other mixes are refused
 
+## Expressions
+
+An expression by itself shows what it comes to, and sends nothing:
+
+| Line | Shows |
+|---|---|
+| `4 + 2` | `6` |
+| `d = 5; d` | `5` |
+| `d == 5` | `true` |
+| `d != 5` | `false` |
+| `not d` or `!d` | `false` |
+
+- `==` `!=` `<` `<=` `>` `>=` compare, and give `true` or `false`. That can be kept, `high = h > 20m`
+- Lengths in different units compare: `1km == 1000m`. A length and a bare number do not
+- Numbers are equal if they differ only by rounding: `0.1 + 0.2 == 0.3`
+- Text and `true` or `false` are only compared with `==` and `!=`, each with its own kind. Text has
+  to match in case too. Groups of vehicles are not compared
+- `not` and `!` turn true and false round. Of numbers, 0 is false and any other true. Text is neither
+- What binds tightest comes first: `-x` and `!x`, then `*` `/`, then `+` `-`, then comparisons, then `not`,
+  then `and`, then `or`.
+  So `not d == 5` is `not (d == 5)`, while `!d == 5` compares `!d` with 5
+- Two values are compared at a time: `1 < x and x < 3`, not `1 < x < 3`
+- `and` and `or` go between things that are true or false, and nothing else. Numbers are refused, or
+  `heading == 90deg or 180deg` would always be true. Write `heading == 90deg or heading == 180deg`
+- A name that is neither a command nor a variable is an error, found before anything is sent
+
+What the vehicle on screen reports can be used too: `alt`, `speed`, `battery`, `heading`, `armed` and
+`mode NAME`, which is true in that mode. A prefix asks another vehicle, or several. They mean what they do in a report.
+
+| Line | Shows |
+|---|---|
+| `alt` | `[vehicle 1] 12.3m` |
+| `alt > 5m` | `[vehicle 1] true` |
+| `not mode guided` | `[vehicle 1] false` |
+| `@[2,3] alt > 5m` | `[vehicle 2] true` and `[vehicle 3] false` |
+
+- They are looked at when their turn on the line comes, and shown to two decimals
+- If one is not known, neither is the result: that is said, and the line goes on. Only `and` and `or` can
+  do without, where the other side settles it: `alt > 5m or armed` is true if it is armed
+- By itself `mode guided` is the command. To ask, put it in brackets: `(mode guided)`, `@2 (mode guided)`
+- `==` and `!=` go by the nearest 0.1 m, 0.1 m/s, 1° or 1%, about what a report shows. `heading == 0deg`
+  is also so at 359.8°
+- `<` and `>` have no such margin, so `@1 alt > @2 alt` can come from a centimetre of noise. Ask for the
+  difference that matters: `@1 alt > @2 alt + 1m`
+- Next to a height a bare number is in metres, `alt > 9`. Other readings need the unit
+- They change, so a variable cannot keep one and a command cannot take one: not `takeoff (alt + 5m)`
+
+### Which vehicle
+
+A prefix in front is for the whole expression, up to the `;` or the line end. With several vehicles the
+expression is worked out for each of them, at the same moment. Vehicles can also be compared, with a
+prefix in front of each reading.
+
+| Expression | |
+|---|---|
+| `@1 alt > 5m and armed` | both are of vehicle 1 |
+| `@1 alt > @2 alt` | vehicle 1 above vehicle 2. Shown without a vehicle, being of both |
+| `@[1,2] alt > @3 alt` | each of 1 and 2 against 3 |
+| `@1 alt > @2 alt and armed` | refused: `armed` could be of either. Write `@1 armed` |
+| `@[1,2] alt > alt` | the prefix is for both, so each vehicle is compared with itself, with a warning |
+| `alt > @2 alt` | refused: the first `alt` needs a prefix too |
+| `alt > @[2,3] alt` | refused: two heights cannot be compared with one |
+| `wait until @1 alt > 5m and armed` | `@1` is the only prefix, so it is assumed for `armed`, with a warning |
+
+To have it without the warning put the prefix in front: `@1 wait until alt > 5m and armed`.
+
 ## Names
 
 Commands and their words can be in any case. Units and variable names are case-sensitive. Mode
@@ -227,6 +293,30 @@ takeoff is accepted, not at 10 m. For that, wait:
 @team { mode guided; arm; takeoff 10m; wait until alt > 9m; goto north 20 alt 10m }
 ```
 
+## If
+
+```
+@[1-3] if battery < 30% { rtl } else { goto north 20 }
+@team if alt > 10m {
+    land
+} else if armed {
+    rtl
+} else {
+    report status
+}
+```
+
+- It is decided for each vehicle, when its turn on the line comes, and for all of them before anything
+  is sent. Then what is in `{ }` goes to those for which it is true, and what is in `else { }` to the
+  others. The `else` starts when the first part is done, waits included
+- If what it asks is not known of one of the vehicles, neither side is sent to any, and the rest of
+  the line is dropped. Taking the `else` could be the dangerous side
+- Both sides are checked when the line is entered, for all of the vehicles
+- Something critical inside is confirmed when the line is entered, though it may not come to that
+- It can ask about another vehicle: `@2 if @1 battery < 20% { takeoff 10m }`. But whom it is for has to be
+  in front, so `if @1 alt > 5m { land }` is refused
+- They can go inside braces and one another. Variables cannot be set inside
+
 ## Waiting
 
 | Command | Holds up the line |
@@ -234,9 +324,12 @@ takeoff is accepted, not at 10 m. For that, wait:
 | `wait 8s` | for that long |
 | `wait until alt > 9m` | until it is so, or fails after 60 seconds |
 | `wait until not armed for 2min` | the same, with a limit of its own |
+| `wait until alt > 9m and speed < 1m/s` | until both are so at once |
 
-- `alt`, `speed`, `battery` and `heading` are compared with `<` `<=` `>` `>=`, and mean what they do
-  in a report. `armed` and `mode NAME` stand alone, or after `not`
+- After `until` goes any expression that is true or false and has something the vehicle reports in it.
+  See Expressions
+- `==` can miss a vehicle passing through, between two readings. It suits a value that is held, such as
+  a heading or a hover. For a climb use `>`
 - With several vehicles, it waits until it is so for all of them at the same moment
 - Ask for a little less than the target. A vehicle told to climb to 10 m may settle at 9.95 m, and
   `alt > 10m` would never come

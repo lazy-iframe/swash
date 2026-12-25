@@ -44,6 +44,10 @@ struct Number {
     Unit   unit  = Unit::None;
 };
 
+struct Boolean {
+    bool value = false;
+};
+
 struct Variable {
     std::string name;
 };
@@ -62,15 +66,26 @@ struct VehicleList {
 struct Operand;
 
 // Never changed once made, so copies share it.
-struct Arithmetic {
-    enum class Op { Add, Subtract, Multiply, Divide, Negate };
+struct Operation {
+    enum class Op {
+        Add, Subtract, Multiply, Divide, Negate,
+        Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Not, And, Or,
+    };
     Op                             op = Op::Add;
-    std::shared_ptr<const Operand> left, right;   // Negate has only `left`
+    std::shared_ptr<const Operand> left, right;   // Negate and Not have only `left`
 };
 
-// Once worked out, only a Number, text or a VehicleList without groups is left. That
-// is all a host or Session::variables() ever sees.
-using Value = std::variant<Number, std::string, Variable, VehicleList, Arithmetic>;
+// Something a vehicle reports, as it is at the moment it is looked at.
+struct Reading {
+    enum class What { Alt, Heading, Speed, Battery, Armed, Mode };
+    What                           what = What::Alt;
+    std::shared_ptr<const Operand> mode;   // Mode: which one. True while the vehicle is in it
+    std::shared_ptr<const Operand> of;     // @2 alt: a VehicleList. Null: of whom the statement is for
+};
+
+// Once worked out, only a Number, a Boolean, text or a VehicleList without groups is
+// left. That is all a host or Session::variables() ever sees.
+using Value = std::variant<Number, Boolean, std::string, Variable, VehicleList, Reading, Operation>;
 
 struct Operand {
     Value value;
@@ -121,24 +136,31 @@ struct Report {
     std::string param;   // Param: which one
 };
 
-// Something a vehicle reports, to be waited for.
-struct Condition {
-    enum class What { Alt, Heading, Speed, Battery, Mode, Armed };
-    enum class Compare { Less, LessEqual, Greater, GreaterEqual };
-    What    what    = What::Armed;
-    Compare compare = Compare::Greater;   // not for Mode and Armed,
-    bool    negated = false;              // which this is for
-    Operand value;                        // none for Armed
-};
-
 // Sends nothing. Holds up the line for `time` or, with `until`, for that at most.
 struct Wait {
-    std::optional<Condition> until;
-    std::optional<Operand>   time;   // the checker fills in the usual limit
+    std::optional<Operand> until;    // an expression with a Reading in it
+    std::optional<Operand> time;     // the checker fills in the usual limit
+};
+
+// 4 + 2, or alt > 5m: shows what it comes to, for each vehicle if there is a Reading in it.
+struct Evaluate { Operand value; };
+
+// if alt > 5m { land } else { rtl }: decided for each vehicle, and each side is for those it
+// fell to. Never handed to a host, which only gets what is inside.
+struct Commands;
+struct If {
+    Operand                         condition;
+    std::shared_ptr<const Commands> then, otherwise;   // `otherwise` may be null
 };
 
 using Action = std::variant<Arm, Disarm, Interlock, Takeoff, Land, ReturnToLaunch, SetMode,
-                            Goto, Mission, ParamSet, Report, Wait>;
+                            Goto, Mission, ParamSet, Report, Wait, Evaluate, If>;
+
+struct Command {
+    Action action;
+    Span   at;
+};
+struct Commands { std::vector<Command> list; };
 
 // ── Statements ────────────────────────────────────────────────────────────────
 
@@ -154,10 +176,6 @@ struct VehicleCommand {
 
 // @2 { arm; takeoff 10m }: one after another, each to all of the vehicles.
 struct Block {
-    struct Command {
-        Action action;
-        Span   at;
-    };
     Operand              target;
     std::vector<Command> commands;
 };
@@ -167,12 +185,15 @@ struct Statement {
     Span at;
 };
 
-// Whether the operator is to be asked before it is sent.
+// Whether the operator is to be asked before it is sent. An `if`: whether anything in it is.
 bool is_critical(const Action& action);
+
+// The modes an expression asks about, once worked out: guided in "mode guided".
+std::vector<std::string> modes_named(const Operand& expression);
 
 // Back to Swash, in one standard spelling. Parsing the result gives the same thing.
 std::string to_string(const Action& action);
-std::string to_string(const Condition& condition);
+std::string to_string(const Operand& expression);
 std::string to_string(const Statement& statement);
 
 } // namespace swash

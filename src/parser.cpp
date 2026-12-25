@@ -18,6 +18,7 @@
 #include "swash/parser.hpp"
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "lexer.hpp"
@@ -49,7 +50,8 @@ public:
                 line(result.statements);
             } catch (Failure& f) {
                 note(f);
-                while (!at(Kind::Newline) && !at(Kind::End)) ++i_;
+                skip();
+                while (at('}')) { ++i_; skip(); }
             }
             if (at(Kind::End)) break;
             ++i_;   // the line end
@@ -65,11 +67,27 @@ private:
     bool         at(char symbol) const { return is(i_, symbol); }
     bool is(size_t i, char symbol) const
     {
-        return tokens_[i].kind == Kind::Symbol && tokens_[i].text[0] == symbol;
+        return tokens_[i].kind == Kind::Symbol && tokens_[i].text.size() == 1 && tokens_[i].text[0] == symbol;
+    }
+    bool is_word(std::string_view word) const { return at(Kind::Word) && lower(cur().text) == word; }
+
+    using Op = Operation::Op;
+    std::optional<Op> comparison(size_t i) const
+    {
+        struct Sign { const char* text; Op op; };
+        static constexpr Sign SIGNS[] = {
+            { "==", Op::Equal },   { "!=", Op::NotEqual },
+            { "<",  Op::Less },    { "<=", Op::LessEqual },
+            { ">",  Op::Greater }, { ">=", Op::GreaterEqual },
+        };
+        if (tokens_[i].kind == Kind::Symbol)
+            for (const Sign& s : SIGNS)
+                if (tokens_[i].text == s.text) return s.op;
+        return std::nullopt;
     }
     bool at_end_of_statement() const
     {
-        return at(';') || at(Kind::Newline) || at(Kind::End) || (in_block_ && at('}'));
+        return at(';') || at(Kind::Newline) || at(Kind::End) || (nested_ > 0 && at('}'));
     }
 
     void note(Failure& f) { errors_.push_back(locate(source_, f.at, std::move(f.message))); }
@@ -122,10 +140,10 @@ private:
         if (++depth_ > 200) fail("This is too long. Split it up with a variable");
     }
 
-    static Operand arithmetic(Arithmetic::Op op, Operand left, Operand right)
+    static Operand operation(Op op, Operand left, Operand right)
     {
         const Span at{ left.at.begin, right.at.end };
-        return { Arithmetic{ op, std::make_shared<const Operand>(std::move(left)),
+        return { Operation{ op, std::make_shared<const Operand>(std::move(left)),
                              std::make_shared<const Operand>(std::move(right)) }, at };
     }
 
@@ -136,17 +154,64 @@ private:
             n->value = -n->value;
             return { *n, at };
         }
-        return { Arithmetic{ Arithmetic::Op::Negate, std::make_shared<const Operand>(std::move(o)), {} }, at };
+        return { Operation{ Operation::Op::Negate, std::make_shared<const Operand>(std::move(o)), {} }, at };
+    }
+
+    static Operand inverse(size_t begin, Operand o)
+    {
+        const Span at{ begin, o.at.end };
+        return { Operation{ Op::Not, std::make_shared<const Operand>(std::move(o)), {} }, at };
+    }
+
+    Operand value()
+    {
+        Operand left = both();
+        while (is_word("or")) {
+            deeper();
+            ++i_;
+            left = operation(Op::Or, std::move(left), both());
+        }
+        return left;
+    }
+
+    Operand both()
+    {
+        Operand left = condition();
+        while (is_word("and")) {
+            deeper();
+            ++i_;
+            left = operation(Op::And, std::move(left), condition());
+        }
+        return left;
+    }
+
+    // `not` takes in a whole comparison, not d == 5, where ! takes one value, !d.
+    Operand condition()
+    {
+        if (is_word("not")) {
+            const size_t begin = cur().at.begin;
+            deeper();
+            ++i_;
+            return inverse(begin, condition());
+        }
+        Operand left = sum();
+        if (const std::optional<Op> op = comparison(i_)) {
+            deeper();
+            ++i_;
+            left = operation(*op, std::move(left), sum());
+            if (comparison(i_)) fail("Only two values are compared at a time. Put one comparison in brackets");
+        }
+        return left;
     }
 
     Operand sum()
     {
         Operand left = product();
         while (at('+') || at('-')) {
-            const auto op = at('+') ? Arithmetic::Op::Add : Arithmetic::Op::Subtract;
+            const Op op = at('+') ? Op::Add : Op::Subtract;
             deeper();
             ++i_;
-            left = arithmetic(op, std::move(left), product());
+            left = operation(op, std::move(left), product());
         }
         return left;
     }
@@ -155,10 +220,10 @@ private:
     {
         Operand left = factor();
         while (at('*') || at('/')) {
-            const auto op = at('*') ? Arithmetic::Op::Multiply : Arithmetic::Op::Divide;
+            const Op op = at('*') ? Op::Multiply : Op::Divide;
             deeper();
             ++i_;
-            left = arithmetic(op, std::move(left), factor());
+            left = operation(op, std::move(left), factor());
         }
         return left;
     }
@@ -171,11 +236,58 @@ private:
             ++i_;
             return negative(begin, factor());
         }
-        if (at(Kind::Number) || at(Kind::Quantity) || at(Kind::String) || at(Kind::Target)) return take();
+        if (at('!')) {
+            const size_t begin = cur().at.begin;
+            deeper();
+            ++i_;
+            return inverse(begin, factor());
+        }
+        if (is_word("true") || is_word("false")) {
+            const Token& t = tokens_[i_++];
+            return { Boolean{ lower(t.text) == "true" }, t.at };
+        }
+        if (at(Kind::Target)) {
+            Operand of = take();
+            if (is_word("not")) fail("Write not in front of the vehicle, such as not @2 armed");
+            if (at('(')) fail("In an expression, vehicles go straight in front of what they report, such as @2 alt");
+            if (!reading() && !is_word("mode")) return of;
+            Operand o = factor();
+            std::get<Reading>(o.value).of = std::make_shared<const Operand>(of);
+            o.at.begin = of.at.begin;
+            return o;
+        }
+        if (const std::optional<Reading::What> what = reading()) {
+            const Token& t = tokens_[i_++];
+            return { Reading{ *what, {}, {} }, t.at };
+        }
+        if (is_word("mode")) {
+            const size_t begin = cur().at.begin;
+            ++i_;
+            if (comparison(i_)) fail("mode takes its name with nothing between, such as mode guided");
+            Operand    mode = mode_name();
+            const Span at{ begin, mode.at.end };
+            return { Reading{ Reading::What::Mode, std::make_shared<const Operand>(std::move(mode)), {} }, at };
+        }
+        if (is_word("not")) fail("not goes in brackets here, or write !");
+        if (at(Kind::Number) || at(Kind::Quantity) || at(Kind::String)) return take();
         if (at('(')) return bracketed();
         if (at_name()) return variable();
         if (at(Kind::Word)) fail("\"" + cur().text + "\" is a word of the language, not a value");
         fail("A value is needed here");
+    }
+
+    // One that is a word by itself, so not mode.
+    std::optional<Reading::What> reading() const
+    {
+        struct Word { const char* word; Reading::What what; };
+        static constexpr Word WORDS[] = {
+            { "alt",     Reading::What::Alt },     { "speed", Reading::What::Speed },
+            { "battery", Reading::What::Battery }, { "armed", Reading::What::Armed },
+            { "heading", Reading::What::Heading },
+        };
+        for (const Word& w : WORDS)
+            if (is_word(w.word)) return w.what;
+        return std::nullopt;
     }
 
     Operand variable()
@@ -189,7 +301,7 @@ private:
         const size_t begin = cur().at.begin;
         deeper();
         ++i_;
-        Operand o = sum();
+        Operand o = value();
         if (!at(')')) fail("The closing ) is missing");
         o.at = { begin, tokens_[i_++].at.end };
         return o;
@@ -243,8 +355,17 @@ private:
             if (t[0].kind == Kind::Quantity)
                 fail("The unit has to touch the number: " + joined);
         }
+        const std::string word = before.kind == Kind::Word ? lower(before.text) : std::string();
+        const bool report = i_ > 1 && lower(tokens_[i_ - 2].text) == "report";
+        if (!report && (at(Kind::Number) || at(Kind::Quantity)) &&
+            (word == "alt" || word == "speed" || word == "battery" || word == "heading"))
+            fail("A comparison is needed after " + word + ", such as > or ==");
         if (at('+') || at('-') || at('*') || at('/'))
             fail("Arithmetic goes in brackets here, such as takeoff (h + 5m)");
+        if (is_word("and") || is_word("or"))
+            fail(lower(cur().text) + " goes between conditions. Between commands, write ;");
+        if (at('=')) fail("= sets a variable, h = 10m. To compare, write ==");
+        if (is_word("else")) fail("else goes straight after the } of an if");
         if (at('{')) fail("{ goes straight after the vehicles, such as @2 { arm; takeoff 10m }");
         if (at('}')) fail("There is no { for this }");
         fail("Unexpected \"" + source_of(cur()) + "\"");
@@ -254,6 +375,7 @@ private:
     {
         Statement s;
         s.at.begin = cur().at.begin;
+        nested_    = 0;
         if (at(Kind::Word) && lower(cur().text) == "let")
             fail("let is not used. Write h = 10m");
         if (at(Kind::Word) && is(i_ + 1, '=')) s.body = assignment();
@@ -266,12 +388,38 @@ private:
             if (c.target && at('{')) {
                 s.body = block(std::move(*c.target));
             } else {
-                c.action = vehicle_command(c.target.has_value());
+                c.action = action(c.target.has_value());
                 s.body   = std::move(c);
             }
         }
         s.at.end = tokens_[i_ - 1].at.end;
         return s;
+    }
+
+    Action action(bool targeted)
+    {
+        if (accept("if")) return condition_and_sides(targeted);
+        if (is_word("else")) fail("else goes straight after the } of an if");
+        if (!at_expression(targeted)) return vehicle_command(targeted);
+        depth_ = 0;
+        return Evaluate{ value() };
+    }
+
+    // Whether a statement that starts here is a value to work out. A name or a reading is, by itself
+    // or in front of an operator. In front of anything else it is a mistyped command,
+    // and so is a lone name after vehicles: a variable is about none.
+    bool at_expression(bool targeted) const
+    {
+        if (at(Kind::Number) || at(Kind::Quantity) || at(Kind::String)) return true;
+        if (at('(') || at('-') || at('!')) return true;
+        if (is_word("not") || is_word("true") || is_word("false")) return true;
+        if (!at_name() && !reading()) return false;
+        const Token& next = tokens_[i_ + 1];   // there is always an End
+        if (next.kind == Kind::Word && (lower(next.text) == "and" || lower(next.text) == "or")) return true;
+        if (next.kind == Kind::Bad) return true;   // for what the lexer had to say, such as on &&
+        if (next.kind == Kind::End || next.kind == Kind::Newline || is(i_ + 1, ';') || (nested_ > 0 && is(i_ + 1, '}')))
+            return !targeted || reading();
+        return comparison(i_ + 1) || is(i_ + 1, '+') || is(i_ + 1, '-') || is(i_ + 1, '*') || is(i_ + 1, '/');
     }
 
     Assignment assignment()
@@ -282,7 +430,7 @@ private:
         a.name = cur().text;
         i_ += 2;   // and the "="
         depth_  = 0;
-        a.value = sum();
+        a.value = value();
         return a;
     }
 
@@ -290,34 +438,101 @@ private:
     // lines after it.
     Block block(Operand target)
     {
-        Block b{ std::move(target), {} };
-        const size_t open   = i_++;
+        return { std::move(target), commands(true) };
+    }
+
+    // What is between { and }, from the {.
+    std::vector<Command> commands(bool targeted)
+    {
+        std::vector<Command> out;
+        const size_t open   = i_;
         const size_t before = errors_.size();
-        in_block_ = true;
+        if (++nested_ > 30) fail("There are too many { inside one another");
+        ++i_;
         while (!at('}') && !at(Kind::End)) {
+            const int depth = nested_;
             try {
                 if (!at_end_of_statement()) {
-                    Block::Command c;
+                    Command c;
                     c.at.begin = cur().at.begin;
-                    if (at(Kind::Target)) fail("Vehicles are already named, in front of the {");
+                    if (at(Kind::Target)) fail("Vehicles go in front of the {, not inside");
                     if (at(Kind::Word) && is(i_ + 1, '=')) fail("Set variables before the {");
-                    c.action = vehicle_command(true);
+                    c.action = action(targeted);
                     c.at.end = tokens_[i_ - 1].at.end;
                     if (!at_end_of_statement()) unexpected();
-                    b.commands.push_back(std::move(c));
+                    out.push_back(std::move(c));
                 }
                 if (!at('}') && !at(Kind::End)) ++i_;   // ";" or the line end
             } catch (Failure& f) {
                 note(f);
-                while (!at('}') && !at(Kind::Newline) && !at(Kind::End)) ++i_;
+                nested_ = depth;
+                skip();
             }
         }
-        in_block_ = false;
+        --nested_;
         if (at('}')) ++i_;
         else if (errors_.size() == before) throw Failure{ tokens_[open].at, "The closing } is missing" };
-        if (b.commands.empty() && errors_.size() == before)
+        if (out.empty() && errors_.size() == before)
             throw Failure{ tokens_[open].at, "There is no command between { and }" };
-        return b;
+        return out;
+    }
+
+    // From a mistake to the end of its line, or to the } it is in front of. Goes over whole
+    // { }, with an `else` after, so that what is inside makes no mistakes of its own.
+    void skip()
+    {
+        int inside = 0;
+        for (; !at(Kind::End); ++i_) {
+            if (at('{')) ++inside;
+            if (at('}') && inside-- == 0) return;
+            if (at(Kind::Newline) && inside == 0) {
+                if (!before_else()) return;
+            }
+        }
+    }
+
+    // Whether only line ends are between here and an `else`.
+    bool before_else() const
+    {
+        size_t i = i_;
+        while (tokens_[i].kind == Kind::Newline) ++i;
+        return tokens_[i].kind == Kind::Word && lower(tokens_[i].text) == "else";
+    }
+
+    // After the word.
+    If condition_and_sides(bool targeted)
+    {
+        const int depth = nested_;
+        if (++nested_ > 30) fail("There are too many ifs inside one another");
+        if (at('{') || at_end_of_statement()) fail("if needs a condition, such as if alt > 5m { land }");
+        If f;
+        depth_      = 0;
+        f.condition = value();
+        if (at('=')) fail("To compare, write ==");
+        if (!at('{')) fail("What to do goes in { } after the condition, such as if alt > 5m { land }");
+        f.then = side(commands(targeted));
+        if (before_else()) {
+            while (at(Kind::Newline)) ++i_;
+            ++i_;
+            if (is_word("if")) {
+                Command c;
+                c.at.begin = cur().at.begin;
+                ++i_;
+                c.action    = condition_and_sides(targeted);
+                c.at.end    = tokens_[i_ - 1].at.end;
+                f.otherwise = side({ std::move(c) });
+            } else {
+                if (!at('{')) fail("else is followed by { } or another if");
+                f.otherwise = side(commands(targeted));
+            }
+        }
+        nested_ = depth;
+        return f;
+    }
+
+    static std::shared_ptr<const Commands> side(std::vector<Command> list)
+    {
+        return std::make_shared<const Commands>(Commands{ std::move(list) });
     }
 
     // "report vars" and "report vehicles", which are about the console.
@@ -334,6 +549,7 @@ private:
     Help help()
     {
         if (at_end_of_statement()) return {};
+        if (accept("if")) return { "if" };
         return { name("help takes the name of a command") };
     }
 
@@ -346,7 +562,10 @@ private:
         if (accept("takeoff"))   return Takeoff{ length("takeoff") };
         if (accept("land"))      return Land{};
         if (accept("rtl"))       return ReturnToLaunch{};
-        if (accept("mode"))      return SetMode{ mode_name() };
+        if (accept("mode")) {
+            depth_ = 0;
+            return SetMode{ mode_name() };
+        }
         if (accept("goto"))      return destination();
         if (accept("mission"))   return mission();
         if (accept("param"))     return param();
@@ -366,52 +585,18 @@ private:
     {
         Wait w;
         if (accept("until")) {
-            w.until = condition();
+            if (at_end_of_statement()) fail("until needs something to wait for, such as alt > 9m");
+            depth_  = 0;
+            w.until = value();
             if (accept("for")) w.time = argument("for needs a time, such as 2min");
         } else {
             w.time = argument("wait needs a time, such as 8s, or until, such as wait until alt > 9m");
         }
         if (at(Kind::Word)) {
             const std::string next = lower(cur().text);
-            if (next == "and" || next == "or") fail("A wait takes one condition");
             if (next == "for") fail("for goes with until. Write wait 8s");
         }
         return w;
-    }
-
-    Condition condition()
-    {
-        struct Word { const char* word; Condition::What what; };
-        static constexpr Word MEASURED[] = {
-            { "alt",   Condition::What::Alt   }, { "heading", Condition::What::Heading },
-            { "speed", Condition::What::Speed }, { "battery", Condition::What::Battery },
-        };
-        Condition c;
-        c.negated = accept("not");
-        if (accept("armed")) return c;
-        if (accept("mode")) {
-            c.what  = Condition::What::Mode;
-            c.value = mode_name();
-            return c;
-        }
-        for (const Word& m : MEASURED) {
-            if (!accept(m.word)) continue;
-            if (c.negated) {
-                --i_;
-                fail("not goes with armed or mode. Here, turn the < or > round");
-            }
-            const std::string word = m.word;
-            if (!at('<') && !at('>')) fail("< or > is needed after " + word);
-            const bool less = at('<'), equal = cur().text.size() == 2;
-            c.what    = m.what;
-            c.compare = less ? (equal ? Condition::Compare::LessEqual : Condition::Compare::Less)
-                             : (equal ? Condition::Compare::GreaterEqual : Condition::Compare::Greater);
-            ++i_;
-            c.value = argument("A value to compare " + word + " with is needed here");
-            return c;
-        }
-        fail("wait until takes alt, speed, battery or heading with < or >, armed, not armed, "
-             "or mode and its name");
     }
 
     Interlock interlock()
@@ -424,12 +609,12 @@ private:
     Operand mode_name()
     {
         if (at(Kind::String)) return take();
-        depth_ = 0;
         if (at('(')) return bracketed();
         Operand     o;
         std::string mode = name("mode needs a mode's name");
         o.at = tokens_[i_ - 1].at;
-        while (at(Kind::Word) && lower(cur().text) != "for") {   // which ends a wait's mode
+        // Words that go on with the expression, or a wait, that the mode is in.
+        while (at(Kind::Word) && !is_word("for") && !is_word("and") && !is_word("or")) {
             mode += " " + name("");
             o.at.end = tokens_[i_ - 1].at.end;
         }
@@ -566,7 +751,7 @@ private:
     std::vector<Error> errors_;
     size_t             i_        = 0;
     int                depth_    = 0;       // of the value being read
-    bool               in_block_ = false;
+    int                nested_   = 0;       // { and if, around what is being read
 };
 
 } // namespace

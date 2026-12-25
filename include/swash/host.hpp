@@ -93,7 +93,7 @@ struct Pose {
     std::optional<double> height_m;      // above home
 };
 
-// What a wait goes by. Leave out what is not known: a wait for it goes on waiting.
+// What expressions go by. Leave out what is not known: a wait for it goes on waiting.
 struct Readings {
     std::optional<double> height_m;          // above home
     std::optional<double> heading_deg;
@@ -116,7 +116,7 @@ struct Confirmation {
     std::vector<Item> items;
 };
 
-enum class Tone { Normal, Error };
+enum class Tone { Normal, Warning, Error };
 
 // Any function may be left empty. A command whose function is missing is refused
 // before anything on its line is sent. None may throw.
@@ -130,7 +130,7 @@ struct Host {
     std::function<std::vector<Vehicle>()>    vehicles;    // connected now
     std::function<std::optional<Vehicle>()>  selected;    // for a command without a prefix
     std::function<Pose(Vehicle)>             pose;
-    std::function<Readings(Vehicle)>         readings;    // for `wait until`
+    std::function<Readings(Vehicle)>         readings;    // for alt, speed and so on
     std::function<std::optional<bool>(Vehicle, const std::string& mode)> in_mode;   // the same
     std::function<double()>                  now;         // seconds, from any start. Without it,
                                                           // the system's steady clock

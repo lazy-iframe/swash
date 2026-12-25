@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "check.hpp"
+#include "evaluate.hpp"
 #include "geo.hpp"
 #include "help.hpp"
 #include "overload.hpp"
@@ -78,8 +79,14 @@ struct Session::Impl {
 
     void error(const Error& e, bool script)
     {
-        error((script ? "line " + std::to_string(e.line) + ", " : std::string()) + "column " +
-              std::to_string(e.column) + ": " + e.message);
+        located(e, script, "", Tone::Error);
+    }
+
+    void located(const Error& e, bool script, const char* kind, Tone tone)
+    {
+        if (host.print)
+            host.print((script ? "line " + std::to_string(e.line) + ", " : std::string()) + "column " +
+                       std::to_string(e.column) + ": " + kind + e.message, tone, {});
     }
 
     void finish()
@@ -97,6 +104,7 @@ struct Session::Impl {
     {
         size_t left = 0;
         for (size_t i = next; i < steps.size(); ++i) {
+            left += std::holds_alternative<Branch>(steps[i]);
             const Send* s = std::get_if<Send>(&steps[i]);
             left += s && !std::holds_alternative<Wait>(s->action);
         }
@@ -118,15 +126,34 @@ struct Session::Impl {
             error(*plan.error, script);
             return false;
         }
+        for (const Error& w : plan.warnings) located(w, script, "Warning: ", Tone::Warning);
         steps = std::move(plan.steps);
         busy  = true;
 
         Confirmation ask;
-        for (const Step& s : steps)
-            if (const Send* c = std::get_if<Send>(&s); c && is_critical(c->action))
-                ask.items.push_back({ to_string(c->action), c->vehicles });
+        critical(steps, {}, ask);
         if (!ask.items.empty()) confirming = host.confirm(ask);
         return true;
+    }
+
+    // What is to be confirmed. `when`: the ifs around it, which may come to nothing.
+    static void critical(const std::vector<Step>& steps, const std::optional<Operand>& when, Confirmation& ask)
+    {
+        using Op = Operation::Op;
+        for (const Step& s : steps) {
+            if (const Send* c = std::get_if<Send>(&s); c && is_critical(c->action))
+                ask.items.push_back({ to_string(c->action) + (when ? ", only if " + to_string(*when) : ""), c->vehicles });
+            const Branch* b = std::get_if<Branch>(&s);
+            if (!b) continue;
+            const auto with = [&](const Operand& o) {
+                if (!when) return o;
+                return Operand{ Operation{ Op::And, std::make_shared<const Operand>(*when),
+                                           std::make_shared<const Operand>(o) }, {} };
+            };
+            critical(b->then->list, with(b->condition), ask);
+            critical(b->otherwise->list,
+                     with({ Operation{ Op::Not, std::make_shared<const Operand>(b->condition), {} }, {} }), ask);
+        }
     }
 
     // As far as it can go without waiting.
@@ -210,7 +237,13 @@ struct Session::Impl {
     bool waited()
     {
         const std::vector<uint32_t> here = connected();
-        for (const uint32_t v : timer->vehicles)
+        std::vector<uint32_t> needed = timer->vehicles;
+        if (timer->wait.until)
+            for_each_reading(*timer->wait.until, [&](const Reading& r) {
+                const std::optional<uint32_t> v = vehicle_of(r);
+                if (v && std::find(needed.begin(), needed.end(), *v) == needed.end()) needed.push_back(*v);
+            });
+        for (const uint32_t v : needed)
             if (!std::binary_search(here.begin(), here.end(), v)) {
                 failed = true;
                 answer(v, "", sent + ": it is no longer connected", Tone::Error);
@@ -227,7 +260,7 @@ struct Session::Impl {
         }
 
         // All of them at once: one that was there and has left again is not there.
-        const Condition&                              c    = *timer->wait.until;
+        const Operand                                 c    = *timer->wait.until;
         const std::string                             what = to_string(c);
         std::vector<std::pair<uint32_t, std::string>> not_yet;
         for (const uint32_t v : timer->vehicles) {
@@ -249,48 +282,171 @@ struct Session::Impl {
         return false;
     }
 
-    // `is` says how it stands instead. What is not known does not hold, negated or not.
-    bool holds(const Condition& c, uint32_t v, std::string& is) const
+    // As things are now, with this vehicle where no other is named. All the readings are of
+    // one moment.
+    Result look(const Operand& o, uint32_t v) const
     {
-        if (c.what == Condition::What::Mode) {
-            const std::optional<bool> in = host.in_mode(v, std::get<std::string>(c.value.value));
-            is = !in ? "Its mode is not known" : *in ? "It is still in that mode" : "It is in another mode";
-            return in && *in != c.negated;
-        }
-        const Readings r = host.readings(v);
-        if (c.what == Condition::What::Armed) {
-            is = !r.armed ? "Whether it is armed is not known" : *r.armed ? "It is armed" : "It is disarmed";
-            return r.armed && *r.armed != c.negated;
-        }
+        std::map<uint32_t, Readings> of;
+        return evaluate(o, [&](const Reading& what) {
+            const uint32_t  whose = vehicle_of(what).value_or(v);
+            if (!of.count(whose)) of[whose] = host.readings ? host.readings(whose) : Readings{};
+            const Readings& r     = of[whose];
+            Result     out    = unknown(what);
+            const auto number = [&](const std::optional<double>& x) {
+                if (!x || !std::isfinite(*x)) return;
+                std::get<Number>(out.value).value = *x;
+                out.known = true;
+            };
+            const auto truth = [&](const std::optional<bool>& x) {
+                if (!x) return;
+                out.value = Boolean{ *x };
+                out.known = true;
+            };
+            switch (what.what) {
+            case Reading::What::Alt:     number(r.height_m);        break;
+            case Reading::What::Heading: number(r.heading_deg);     break;
+            case Reading::What::Speed:   number(r.speed_mps);       break;
+            case Reading::What::Battery: number(r.battery_percent); break;
+            case Reading::What::Armed:   truth(r.armed);            break;
+            case Reading::What::Mode:
+                truth(host.in_mode ? host.in_mode(whose, std::get<std::string>(what.mode->value)) : std::nullopt);
+                break;
+            }
+            return out;
+        });
+    }
 
-        std::optional<double> x;
-        const char*           name = "";
-        const char*           unit = "";
-        switch (c.what) {
-        case Condition::What::Alt:     x = r.height_m;        name = "alt";     unit = " m";   break;
-        case Condition::What::Heading: x = r.heading_deg;     name = "heading"; unit = " deg"; break;
-        case Condition::What::Speed:   x = r.speed_mps;       name = "speed";   unit = " m/s"; break;
-        case Condition::What::Battery: x = r.battery_percent; name = "battery"; unit = "%";    break;
-        default: break;
-        }
-        if (!x || !std::isfinite(*x)) {
-            is = std::string(name) + " is not known";
-            return false;
-        }
-        char b[64];
-        std::snprintf(b, sizeof b, "%s is %.2f%s", name, *x, unit);
-        is = b;
-        const double want = number(c.value);
-        switch (c.compare) {
-        case Condition::Compare::Less:         return *x < want;
-        case Condition::Compare::LessEqual:    return *x <= want;
-        case Condition::Compare::Greater:      return *x > want;
-        case Condition::Compare::GreaterEqual: return *x >= want;
+    // `is` says how it stands instead. What is not known does not hold, negated or not.
+    bool holds(const Operand& c, uint32_t v, std::string& is) const
+    {
+        try {
+            const Result r = look(c, v);
+            if (r.known && std::get<Boolean>(r.value).value) return true;
+            is = standing(c, v);
+        } catch (const Failure& f) {   // a division by a reading that is 0
+            is = standing(c, v) + ". " + f.message;
         }
         return false;
     }
 
+    // Each reading in it once: "alt is 4.00 m. It is armed".
+    std::string standing(const Operand& c, uint32_t v) const
+    {
+        std::vector<std::string> said;
+        for_each_reading(c, [&](const Reading& what) {
+            const Result      r    = look({ what, {} }, v);
+            const std::string name = to_string(Operand{ what, {} });
+            std::string       s;
+            if (const Number* n = std::get_if<Number>(&r.value)) {
+                const char* unit = n->unit == Unit::Metre          ? " m"
+                                 : n->unit == Unit::MetrePerSecond ? " m/s"
+                                 : n->unit == Unit::Degree         ? " deg" : "%";
+                char b[64];
+                std::snprintf(b, sizeof b, " is %.2f%s", n->value, unit);
+                s = name + (r.known ? b : " is not known");
+            } else {
+                const bool armed = what.what == Reading::What::Armed;
+                const bool yes   = std::get<Boolean>(r.value).value;
+                const std::optional<uint32_t> other = vehicle_of(what);
+                const std::string it   = other ? "vehicle " + std::to_string(*other) : "it";
+                const std::string It   = other ? "Vehicle " + std::to_string(*other) : "It";
+                const std::string mode = to_string(Operand{ Reading{ what.what, what.mode, {} }, {} });
+                if (!r.known)   s = armed ? "Whether " + it + " is armed is not known"
+                                  : other ? "The mode of " + it + " is not known" : "Its mode is not known";
+                else if (armed) s = It + (yes ? " is armed" : " is disarmed");
+                else            s = It + (yes ? " is in " : " is not in ") + mode;
+            }
+            if (std::find(said.begin(), said.end(), s) == said.end()) said.push_back(s);
+        });
+        std::string out;
+        for (const std::string& s : said) out += (out.empty() ? "" : ". ") + s;
+        return out;
+    }
+
     void execute(const Assignment& a) { vars[a.name] = a.value.value; }
+    void execute(const Show& e)
+    {
+        if (e.vehicles.empty()) {
+            Operand o{ evaluate(e.value, unknown).value, {} };
+            if (Number* n = std::get_if<Number>(&o.value)) n->value = shown(n->value);
+            return say(to_string(o));
+        }
+        for (const uint32_t v : e.vehicles) show(e, v);
+    }
+
+    // Decided for all of the vehicles before anything is sent to one. What is not known is
+    // neither true nor false, and to take the else for it could be the dangerous side.
+    void execute(const Branch& b)
+    {
+        const std::string           what = "if " + to_string(b.condition);
+        const std::vector<uint32_t> here = connected();
+        std::vector<uint32_t>       yes, no;
+        for (const uint32_t v : b.vehicles) {
+            std::string why;
+            if (!std::binary_search(here.begin(), here.end(), v)) {
+                why = "it is no longer connected";
+            } else {
+                try {
+                    const Result r = look(b.condition, v);
+                    if (r.known) (std::get<Boolean>(r.value).value ? yes : no).push_back(v);
+                    else         why = standing(b.condition, v);
+                } catch (const Failure& f) {
+                    why = standing(b.condition, v) + ". " + f.message;
+                }
+            }
+            if (why.empty()) continue;
+            failed = true;
+            answer(v, "", what + ": " + why + ". Nothing in it was sent", Tone::Error);
+        }
+        if (failed) return;
+        if (has_reading(b.condition))
+            for (const uint32_t v : b.vehicles)
+                answer(v, "", what + (std::find(yes.begin(), yes.end(), v) != yes.end() ? ": true" : ": false"), Tone::Normal);
+
+        std::vector<Step> chosen;
+        const auto take = [&](const std::shared_ptr<const Steps>& side, const std::vector<uint32_t>& vehicles) {
+            if (vehicles.empty()) return;
+            for (Step s : side->list) {
+                if (Send* c = std::get_if<Send>(&s))     c->vehicles = vehicles;
+                if (Branch* c = std::get_if<Branch>(&s)) c->vehicles = vehicles;
+                if (Show* c = std::get_if<Show>(&s); c && !c->vehicles.empty()) c->vehicles = vehicles;
+                chosen.push_back(std::move(s));
+            }
+        };
+        take(b.then, yes);
+        take(b.otherwise, no);
+        steps.insert(steps.begin() + (std::ptrdiff_t)next, chosen.begin(), chosen.end());
+    }
+
+    void show(const Show& e, uint32_t v)
+    {
+        try {
+            Operand      o;
+            const Result r = look(e.value, v);
+            if (!r.known) return answer(v, "", standing(e.value, v), Tone::Normal);
+            o.value = r.value;
+            // More decimals than a reading is good for would only be noise.
+            if (Number* n = std::get_if<Number>(&o.value))
+                if (std::fabs(n->value) < 1e12) n->value = shown(std::round(n->value * 100.0) / 100.0);
+            // Of several vehicles together, it is not of this one.
+            bool mixed = false;
+            for_each_reading(e.value, [&](const Reading& what) { mixed = mixed || vehicle_of(what).value_or(v) != v; });
+            if (mixed && e.vehicles.size() == 1) say(to_string(o));
+            else                                 answer(v, "", to_string(o), Tone::Normal);
+        } catch (const Failure& f) {
+            answer(v, "", to_string(e.value) + ": " + f.message, Tone::Error);
+        }
+    }
+
+    // To 15 digits, so that 0.1 + 0.2 reads 0.3.
+    static double shown(double v)
+    {
+        if (v == 0.0) return 0.0;   // never -0
+        const double scale   = std::pow(10.0, 14.0 - std::floor(std::log10(std::fabs(v))));
+        const double rounded = std::round(v * scale) / scale;
+        return std::isfinite(rounded) && rounded != 0.0 ? rounded : v;
+    }
+
     void execute(const Help& h) { say(help_text(h.topic)); }
 
     void execute(const Vars&)
@@ -360,6 +516,8 @@ struct Session::Impl {
                 [&](const ParamSet& a)     { return host.param_set(v, a.name, number(a.value)); },
                 [&](const Report& a)       { return host.report(v, a); },
                 [&](const Wait&)           { return Pending::accepted(); },   // seen to above
+                [&](const If&)             { return Pending::accepted(); },   // a Branch
+                [&](const Evaluate&)       { return Pending::accepted(); },   // a Show, never sent
             }, c.action), false });
         }
         waiting = std::move(out);

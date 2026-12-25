@@ -17,6 +17,7 @@
 
 #pragma once
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,11 +37,29 @@ struct Send {
     Action                action;     // no variables; lengths in metres
 };
 
-using Step = std::variant<Assignment, Help, Vars, Vehicles, Send>;
+// An expression to work out when its turn comes, for each of the vehicles. None if there
+// is no reading in it.
+struct Show {
+    Operand               value;
+    std::vector<uint32_t> vehicles;
+};
+
+// An `if`, to decide for each of the vehicles when its turn comes. The steps inside are for
+// all of them until then.
+struct Steps;
+struct Branch {
+    Operand                      condition;
+    std::vector<uint32_t>        vehicles;
+    std::shared_ptr<const Steps> then, otherwise;   // neither is null
+};
+
+using Step = std::variant<Assignment, Show, Help, Vars, Vehicles, Send, Branch>;
+struct Steps { std::vector<Step> list; };
 
 struct Plan {
     std::vector<Step>    steps;   // empty if there is an error
     std::optional<Error> error;   // the first
+    std::vector<Error>   warnings;
 };
 
 // How long `wait until` waits when the line does not say.

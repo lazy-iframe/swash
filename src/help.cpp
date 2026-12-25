@@ -44,12 +44,19 @@ constexpr Entry ENTRIES[] = {
       "mode, position, armed or param NAME, and vehicles or vars, which are about the console" },
     { "status",    "report status",               "How the vehicle is" },
     { "wait",      "wait until alt > 9m",
-      "Hold up the rest of the line, until every vehicle named is there at once. Takes alt,\n"
-      "speed, battery or heading with < or >, armed, not armed, or mode and its name. It gives\n"
-      "up after 60 s, or as long as you say: wait until not armed for 2min. wait 8s just waits" },
+      "Hold up the rest of the line, until every vehicle named is there at once. Takes any\n"
+      "expression with alt, speed, battery, heading, armed or mode NAME in it. It gives up after\n"
+      "60 s, or as long as you say: wait until not armed for 2min. wait 8s just waits" },
+    { "if",        "if alt > 5m { land }",
+      "Do something only if it is so. Decided for each vehicle: @[1-3] if battery < 30% { rtl }\n"
+      "sends rtl to those that are low. else { } is for the others, and else if asks again" },
     { "variables", "h = 10m",                     "Set a variable, used as takeoff h. Arithmetic goes in\n"
                                                   "brackets: takeoff (h + 5m). Text goes in quotes:\n"
                                                   "m = \"guided\", used as mode (m)" },
+    { "expressions", "4 + 2",                     "Show what something comes to. Takes + - * / and brackets,\n"
+                                                  "== != < <= > >= to compare, and, or and not for\n"
+                                                  "conditions. The result can be kept: ok = h > 5m. alt, speed,\n"
+                                                  "battery, heading, armed and (mode NAME) are what the vehicle reports" },
     { "groups",    "@[1-4] { arm; takeoff 10m }", "Several commands to the same vehicles. A group can\n"
                                                   "have a name: team = @[1-4], used as @team" },
     { "vars",      "report vars",                 "List the variables" },
