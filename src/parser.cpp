@@ -137,7 +137,7 @@ private:
     // tree, which is walked by recursion.
     void deeper()
     {
-        if (++depth_ > 200) fail("This is too long. Split it up with a variable");
+        if (++depth_ > 64) fail("This is too long. Split it up with a variable");
     }
 
     static Operand operation(Op op, Operand left, Operand right)

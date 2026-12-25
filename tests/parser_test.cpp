@@ -273,14 +273,14 @@ int main()
     {
         std::string deep;
         for (int i = 0; i < 100000; ++i) deep += "mode (";
-        refused(deep, 1, 1206, "too long");
+        refused(deep, 1, 390, "too long");
     }
     refused("1 < 2 < 3", 1, 7, "two values");
     refused("true == not false", 1, 9, "brackets");
     refused("d == ", 1, 6, "A value is needed");
     refused("d 5", 1, 1, "not a command");
     refused("4 5", 1, 3, "Unexpected");
-    refused(std::string(100000, '!') + "1", 1, 201, "too long");
+    refused(std::string(100000, '!') + "1", 1, 65, "too long");
     refused("wait until alt > 5 and", 1, 23, "A value is needed");
     refused("wait 5s and armed", 1, 9, "between conditions");
     refused("arm and takeoff 5", 1, 5, "write ;");
@@ -312,8 +312,8 @@ int main()
     refused("@2 { }", 1, 4, "no command");
     refused("arm }", 1, 5, "no {");
     refused("arm { land }", 1, 5, "after the vehicles");
-    refused("h = " + std::string(100000, '('), 1, 205, "too long");
-    refused("h = " + std::string(100000, '-') + "1", 1, 205, "too long");
+    refused("h = " + std::string(100000, '('), 1, 69, "too long");
+    refused("h = " + std::string(100000, '-') + "1", 1, 69, "too long");
     refused("goto 10", 1, 6, "somewhere");
     refused("arm\"x\"", 1, 4, "space");
     refused("takeoff " + std::string(400, '9'), 1, 9, "too large");

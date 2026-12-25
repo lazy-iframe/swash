@@ -30,6 +30,8 @@
 namespace swash {
 namespace {
 
+using Targets = std::vector<uint32_t>;
+
 class Checker {
 public:
     Checker(std::map<std::string, Value> variables, const Host& host)
@@ -70,8 +72,6 @@ public:
     const std::vector<Warning>& warnings() const { return warnings_; }
 
 private:
-    using Targets = std::vector<uint32_t>;
-
     // ── Values ────────────────────────────────────────────────────────────────
 
     const Value& variable(const std::string& name, Span at) const
@@ -166,7 +166,9 @@ private:
                 throw Failure{ at, "\"" + to_string(o) + "\" is not supported here" };
             const std::optional<uint32_t> one  = vehicle_of(r);
             const Wait                    asks{ Operand{ Reading{ r.what, r.mode, {} }, {} }, {} };
-            for (const uint32_t v : one ? Targets{ *one } : vehicles) possible_for(v, asks, modes_named(*asks.until), at);
+            Targets asked = vehicles;
+            if (one) asked.assign(1, *one);
+            for (const uint32_t v : asked) possible_for(v, asks, modes_named(*asks.until), at);
         });
     }
 
