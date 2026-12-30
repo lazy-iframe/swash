@@ -1,11 +1,11 @@
-# **Swa**in **Sh**ell (swash)
+# *Swa*in *Sh*ell (*swash*)
 
 A small command language for vehicles. It is a C++17 library that knows nothing of MAVLink or
 of any ground station: the program using it, the **host**, supplies the functions that do the
 work. The console of [Free Body Problem](https://github.com/lazy-iframe/freebodyproblem) is its
 first host.
 
-**Draft 7**: commands, reports, waits, variables, expressions and `if`. Loops are reserved for later.
+**Draft 8**: commands, reports, waits, variables, expressions, `if` and `repeat`.
 
 - [grammar.ebnf](grammar.ebnf): the grammar
 - [examples/valid.swash](examples/valid.swash): lines that must parse
@@ -62,6 +62,7 @@ while (session.busy()) session.poll();
 
 - A command whose function is missing is refused before anything on its line is sent
 - `arm`, `disarm` and `interlock` also need `confirm`. Without it they are never sent
+- `scripts` and `script` list and read the files for `script list`, `script run` and the others
 - `run()` and `poll()` do not block. `cancel()` is Ctrl-C
 - `accept()` and `refuse()` are for what the vehicle said, `fail()` for anything else that went wrong
 - The host has to answer every `Pending`, with a time limit of its own for a vehicle that says
@@ -234,8 +235,8 @@ An expression by itself shows what it comes to, and sends nothing:
   `heading == 90deg or 180deg` would always be true. Write `heading == 90deg or heading == 180deg`
 - A name that is neither a command nor a variable is an error, found before anything is sent
 
-What the vehicle on screen reports can be used too: `alt`, `speed`, `battery`, `heading`, `armed` and
-`mode NAME`, which is true in that mode. A prefix asks another vehicle, or several. They mean what they do in a report.
+What the vehicle on screen reports can be used too: `alt`, `speed`, `battery`, `heading`, `armed`,
+`mode NAME`, which is true in that mode, and `arrived`, which is about a [goto](#arriving). A prefix asks another vehicle, or several. They mean what they do in a report.
 
 | Line | Shows |
 |---|---|
@@ -293,6 +294,32 @@ takeoff is accepted, not at 10 m. For that, wait:
 @team { mode guided; arm; takeoff 10m; wait until alt > 9m; goto north 20 alt 10m }
 ```
 
+A goto too is accepted long before it is done. `wait until arrived` waits for the end of it:
+
+```
+goto north 50 alt 20; wait until arrived for 2min; goto east 50; wait until arrived; land
+```
+
+### Arriving
+
+A vehicle has `arrived` when all of these are so of the last goto it was sent on this line:
+
+- it is within 2 m of the place, over the ground
+- it is within 1 m of the height, if the goto gave one with `alt`, `up`, `down` or `heave`
+- it is moving at 0.5 m/s or less, so flying through the place is not enough. Climbing and descending count
+  too, if the goto gave a height
+
+And:
+
+- It needs a goto before it on the same line, for each of the vehicles. A `takeoff`, `land`, `rtl`, `mode`
+  or `mission` after the goto ends it. Without one the line is refused before anything is sent
+- After an `if`, it is only for vehicles that were on a goto whichever side they took
+- With several vehicles each is compared with its own place, and `wait` goes on when all are there
+- The limit is 60 seconds here too, which is short for a long way: 500 m at 5 m/s takes 100 s
+- If it runs out, how far off the vehicle is gets shown, and the rest of the line is dropped. That is also
+  how a goto that never reached the vehicle shows, where it does not acknowledge them
+- A host can refuse it for a vehicle that cannot stop, such as a plane
+
 ## If
 
 ```
@@ -316,6 +343,66 @@ takeoff is accepted, not at 10 m. For that, wait:
 - It can ask about another vehicle: `@2 if @1 battery < 20% { takeoff 10m }`. But whom it is for has to be
   in front, so `if @1 alt > 5m { land }` is refused
 - They can go inside braces and one another. Variables cannot be set inside
+
+## Repeat
+
+```
+repeat 4 { goto north 20; wait until arrived; report battery }
+n = 10
+@[1-3] repeat n while battery > 30% {
+    goto up 5; wait until arrived
+    goto down 5; wait until arrived
+}
+```
+
+- The number is a whole one, from 1 to 100, and may be a variable. It is settled when the line is entered, so
+  every loop ends: there is no `while` without it
+- `while` is looked at before each pass, the first included, for each vehicle by itself. Those for which it is
+  false are done with the repeat, and the others go on. It is not looked at during a pass
+- If it is not known of one of them, the rest of the line is dropped, as with an `if`
+- All of the vehicles finish a pass before any starts the next
+- Whatever ends a line ends the repeat with it: a refusal, no answer, a wait that runs out, a vehicle lost, Ctrl-C
+- A pass starts as soon as the last command of the one before is accepted. A `goto` is accepted at once, so
+  have it wait: without `wait until arrived`, `repeat 4 { goto north 20 }` comes to little more than one
+- `arm`, `disarm` and `interlock` cannot be inside, since they would be confirmed once and sent many times
+- An `if` can go inside a repeat and a repeat inside an `if`, but not a repeat inside another. Variables cannot be set inside
+
+## Scripts
+
+```
+script list
+script show survey
+script check survey
+script run survey
+```
+
+A script, `simple.swash`, run with `script run simple`:
+
+```
+# simple.swash
+mode guided;
+arm;
+if (alt < 0.1m) {takeoff 10;
+wait until alt == 10m;}
+goto north 40m west 20m;
+wait until arrived;
+report status
+```
+
+It takes off only if the vehicle is on the ground, and reports once the `goto` is done.
+
+- A script is a file of lines like those typed. The host decides where they are kept
+- All of it is one line as far as [running](#running-a-line) goes: nothing is sent unless every line is right, what is
+  critical is confirmed once, up front, and whatever ends a line early ends the script
+- `script check` looks for mistakes and sends nothing. It says `script ok`, or lists the mistakes: those of
+  grammar if there are any, and otherwise the first of each statement, up to a variable that could not be set
+- It goes by the variables, vehicles and modes there are at that moment, as `script run` would. So a script for `@2` is
+  not ok while vehicle 2 is not connected, and `script run` checks again
+- `script show` prints it, with line numbers
+- `script run`, `check` and `show` go on a line by themselves. A script cannot run another
+- It shares the console's variables: `h = 20m` and then `script run survey` gives the script `h`, and
+  what it sets is still set afterwards
+- A name with spaces needs quotes: `script run "north field"`
 
 ## Waiting
 

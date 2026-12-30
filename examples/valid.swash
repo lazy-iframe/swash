@@ -95,6 +95,14 @@ not armed
 # If
 if alt > 5m { land }
 @[1-3] if battery < 30% { rtl } else { goto north 20 }
+
+script list
+
+# Again and again
+repeat 2 { goto up 0; wait until arrived }
+n = 2
+@[1,2] repeat n while battery > 30% and not armed { if alt > 5m { report alt } else { goto up 1 }; wait 1s }
+@2 { goto up 0; repeat (n + 1) { report battery } }
 @[1-3] if alt > 90m { land } else if not armed { arm; takeoff 5m } else { report status }
 @[1,2] { report alt; if (mode guided) { land }; report mode }
 @2 if @1 battery < 20% and @1 armed { takeoff 10m }
@@ -139,6 +147,9 @@ wait until alt - 5m > 2m
 wait until not (armed == true)
 wait until not armed
 wait until mode guided for 5s
+goto up 0; wait until arrived for 2min
+@[1,2] { goto up 0; wait until arrived and battery > 20%; land }
+goto up 0; arrived
 wait until not mode "Altitude Hold"
 @[1-3] { takeoff h; wait until alt > (h - 20m) for 90s; goto north 20 }
 

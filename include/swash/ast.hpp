@@ -77,7 +77,8 @@ struct Operation {
 
 // Something a vehicle reports, as it is at the moment it is looked at.
 struct Reading {
-    enum class What { Alt, Heading, Speed, Battery, Armed, Mode };
+    // Arrived: at the end of the last goto on the line. Worked out here, not by the host.
+    enum class What { Alt, Heading, Speed, Battery, Armed, Mode, Arrived };
     What                           what = What::Alt;
     std::shared_ptr<const Operand> mode;   // Mode: which one. True while the vehicle is in it
     std::shared_ptr<const Operand> of;     // @2 alt: a VehicleList. Null: of whom the statement is for
@@ -153,8 +154,17 @@ struct If {
     std::shared_ptr<const Commands> then, otherwise;   // `otherwise` may be null
 };
 
+// repeat 4 while battery > 30% { goto surge 20; wait until arrived }: `count` times at most.
+// The condition, if there is one, is looked at before each pass, for each vehicle, and those for
+// which it is false are done. Never handed to a host either.
+struct Repeat {
+    Operand                         count;
+    std::optional<Operand>          condition;
+    std::shared_ptr<const Commands> body;
+};
+
 using Action = std::variant<Arm, Disarm, Interlock, Takeoff, Land, ReturnToLaunch, SetMode,
-                            Goto, Mission, ParamSet, Report, Wait, Evaluate, If>;
+                            Goto, Mission, ParamSet, Report, Wait, Evaluate, If, Repeat>;
 
 struct Command {
     Action action;
@@ -168,6 +178,9 @@ struct Assignment { std::string name; Operand value; };
 struct Help { std::string topic; };   // empty: everything
 struct Vars {};       // report vars
 struct Vehicles {};   // report vehicles
+struct ScriptList {};                      // script list
+// script run survey: a line by itself.
+struct ScriptUse { enum class What { Run, Check, Show }; What what; std::string name; };
 
 struct VehicleCommand {
     std::optional<Operand> target;   // a VehicleList or a Variable; absent: the one on screen
@@ -181,11 +194,11 @@ struct Block {
 };
 
 struct Statement {
-    std::variant<Assignment, Help, Vars, Vehicles, VehicleCommand, Block> body;
+    std::variant<Assignment, Help, Vars, Vehicles, ScriptList, ScriptUse, VehicleCommand, Block> body;
     Span at;
 };
 
-// Whether the operator is to be asked before it is sent. An `if`: whether anything in it is.
+// Whether the operator is to be asked before it is sent. An `if` or `repeat`: whether anything in it is.
 bool is_critical(const Action& action);
 
 // The modes an expression asks about, once worked out: guided in "mode guided".

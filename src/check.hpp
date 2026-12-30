@@ -53,20 +53,33 @@ struct Branch {
     std::shared_ptr<const Steps> then, otherwise;   // neither is null
 };
 
-using Step = std::variant<Assignment, Show, Help, Vars, Vehicles, Send, Branch>;
+// A `repeat`, or what is left of one: `pass` of them are behind it. As with a Branch, whom the
+// steps inside are for is settled when their turn comes.
+struct Loop {
+    int                          count = 0, pass = 0;
+    std::optional<Operand>       condition;
+    std::vector<uint32_t>        vehicles;
+    std::shared_ptr<const Steps> body;   // not null
+};
+
+using Step = std::variant<Assignment, Show, Help, Vars, Vehicles, ScriptList, Send, Branch, Loop>;
 struct Steps { std::vector<Step> list; };
 
 struct Plan {
-    std::vector<Step>    steps;   // empty if there is an error
-    std::optional<Error> error;   // the first
-    std::vector<Error>   warnings;
+    std::vector<Step>  steps;    // empty if there is an error
+    std::vector<Error> errors;
+    std::vector<Error> warnings;
 };
 
 // How long `wait until` waits when the line does not say.
 constexpr double WAIT_LIMIT_S = 60.0;
 
-// Everything that can be known to be wrong before anything is sent.
+// The most times that a `repeat` can.
+constexpr int REPEAT_LIMIT = 100;
+
+// Everything that can be known to be wrong before anything is sent. The first mistake, or with
+// `all` the first of each statement, as far as those after one can be judged.
 Plan check(std::string_view source, const std::vector<Statement>& statements,
-           std::map<std::string, Value> variables, const Host& host);
+           std::map<std::string, Value> variables, const Host& host, bool all = false);
 
 } // namespace swash

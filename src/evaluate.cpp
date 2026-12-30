@@ -181,6 +181,7 @@ Result unknown(const Reading& r)
     case Reading::What::Heading: v = Number{ 0.0, Unit::Degree };         break;
     case Reading::What::Battery: v = Number{ 0.0, Unit::Percent };        break;
     case Reading::What::Armed:
+    case Reading::What::Arrived:
     case Reading::What::Mode:    break;
     }
     return { std::move(v), false, true };

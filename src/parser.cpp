@@ -283,7 +283,7 @@ private:
         static constexpr Word WORDS[] = {
             { "alt",     Reading::What::Alt },     { "speed", Reading::What::Speed },
             { "battery", Reading::What::Battery }, { "armed", Reading::What::Armed },
-            { "heading", Reading::What::Heading },
+            { "heading", Reading::What::Heading }, { "arrived", Reading::What::Arrived },
         };
         for (const Word& w : WORDS)
             if (is_word(w.word)) return w.what;
@@ -382,6 +382,13 @@ private:
         else if (accept("help"))     s.body = help();
         else if (console_report("vars"))     s.body = Vars{};
         else if (console_report("vehicles")) s.body = Vehicles{};
+        else if (accept("script")) {
+            if (accept("list"))     s.body = ScriptList{};
+            else if (accept("run"))   s.body = ScriptUse{ ScriptUse::What::Run, script_name("run") };
+            else if (accept("check")) s.body = ScriptUse{ ScriptUse::What::Check, script_name("check") };
+            else if (accept("show"))  s.body = ScriptUse{ ScriptUse::What::Show, script_name("show") };
+            else fail("script needs list, or run, check or show and a name: script run survey");
+        }
         else {
             VehicleCommand c;
             if (at(Kind::Target)) c.target = take();
@@ -399,7 +406,10 @@ private:
     Action action(bool targeted)
     {
         if (accept("if")) return condition_and_sides(targeted);
+        if (accept("repeat")) return repeat(targeted);
+        if (is_word("while")) fail("while goes with repeat, which gives it a limit, such as repeat 10 while alt > 5m { }");
         if (is_word("else")) fail("else goes straight after the } of an if");
+        if (is_word("script")) fail("script takes no vehicles and does not go in { }. The vehicles are named in the script");
         if (!at_expression(targeted)) return vehicle_command(targeted);
         depth_ = 0;
         return Evaluate{ value() };
@@ -530,6 +540,23 @@ private:
         return f;
     }
 
+    // After the word.
+    Repeat repeat(bool targeted)
+    {
+        if (is_word("while")) fail("repeat needs a limit too, such as repeat 10 while alt > 5m { }");
+        Repeat r;
+        r.count = plain("repeat");
+        if (accept("while")) {
+            if (at('{') || at_end_of_statement()) fail("while needs a condition, such as repeat 10 while alt > 5m { }");
+            depth_      = 0;
+            r.condition = value();
+            if (at('=')) fail("To compare, write ==");
+        }
+        if (!at('{')) fail("What to repeat goes in { }, such as repeat 4 { goto surge 20; wait until arrived }");
+        r.body = side(commands(targeted));
+        return r;
+    }
+
     static std::shared_ptr<const Commands> side(std::vector<Command> list)
     {
         return std::make_shared<const Commands>(Commands{ std::move(list) });
@@ -550,7 +577,30 @@ private:
     {
         if (at_end_of_statement()) return {};
         if (accept("if")) return { "if" };
+        if (accept("repeat") || accept("while")) return { "repeat" };
         return { name("help takes the name of a command") };
+    }
+
+    // A file's name, which without quotes may be what is no word or several: 2-legs, survey.swash.
+    std::string script_name(const std::string& after)
+    {
+        if (at(Kind::String)) return std::get<std::string>(take().value);
+        // Not where the token begins: a Bad one is only the part that is wrong.
+        size_t begin = tokens_[i_ - 1].at.end;
+        while (begin < source_.size() && (source_[begin] == ' ' || source_[begin] == '\t')) ++begin;
+        size_t end = begin;
+        const auto fits = [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                   c == '_' || c == '-' || c == '.' || (c & 0x80);
+        };
+        while (end < source_.size() && fits(source_[end])) ++end;
+        if (end == begin) fail("script " + after + " needs a name, such as script " + after + " survey");
+        while (!at(Kind::End) && cur().at.begin < end) ++i_;
+        if (tokens_[i_ - 1].at.end != end) {
+            --i_;
+            throw Failure{ { begin, tokens_[i_].at.end }, "Put quotes around the script's name" };
+        }
+        return std::string(source_.substr(begin, end - begin));
     }
 
     Action vehicle_command(bool targeted)

@@ -244,3 +244,33 @@ wait until battery < 25
 wait until battery > 120%
 # check: a speed needs its unit
 wait until speed < 1
+# check: arrived where?
+wait until arrived
+# check: it was told to land after the goto
+goto north 20; land; wait until arrived
+# syntax: a while without a limit
+while alt > 5m { land }
+# syntax: here too
+repeat while alt > 5m { land }
+# syntax: how many?
+repeat { land }
+# syntax: repeat what?
+repeat 4 land
+# check: too many
+repeat 101 { report alt }
+# check: once or twice, not in between
+repeat 1.5 { report alt }
+# check: one inside another
+repeat 2 { repeat 2 { report alt } }
+# check: confirmed once, sent twice
+repeat 2 { arm }
+# check: this would be so for ever
+repeat 2 while 5m > 2m { report alt }
+# syntax: list or run?
+script survey
+# syntax: run what?
+script run
+# syntax: a script names its own vehicles
+@2 script run survey
+# check: not with anything else
+script run survey; land

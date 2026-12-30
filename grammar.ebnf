@@ -1,4 +1,4 @@
-(* Swain Shell (swash), grammar draft 7: commands, reports, waits, variables, expressions and if.
+(* Swain Shell (swash), grammar draft 8: commands, reports, waits, variables, expressions, if and repeat.
 
    Notation:  "x"       this text            [ x ]     optional
               a b       a, then b            { x }     none or more
@@ -19,6 +19,7 @@ statement       = assignment
                 | console_command
                 | [ TARGET ] vehicle_command
                 | [ TARGET ] if
+                | [ TARGET ] repeat
                 | block ;
 
 assignment      = NAME "=" value ;
@@ -32,16 +33,21 @@ block           = TARGET braces ;
 braces          = "{" { separator } step
                       { separator { separator } step }
                       { separator } "}" ;
-step            = vehicle_command | expression | if ;
+step            = vehicle_command | expression | if | repeat ;
 
 (* For each vehicle by itself. Line ends may come before the "else". *)
 if              = "if" value braces [ { NEWLINE } "else" ( if | braces ) ] ;
+
+(* So many times at most. While the value is true, for each vehicle by itself. *)
+repeat          = "repeat" plain [ "while" value ] braces ;
 
 separator       = ";" | NEWLINE ;
 
 (* About the console itself, so never addressed to a vehicle. *)
 console_command = "help" [ WORD ]
-                | "report" ( "vars" | "vehicles" ) ;
+                | "report" ( "vars" | "vehicles" )
+                | "script" ( "list" | ( "run" | "check" | "show" ) script_name ) ;   (* all but "list" on a line by itself *)
+script_name     = STRING | ? letters, digits, "_", "-", "." and anything outside ASCII, without a gap ? ;
 
 vehicle_command = "arm"
                 | "disarm"
@@ -107,7 +113,7 @@ factor          = ( "-" | "!" ) factor
    the only one named inside. If different ones are named, each reading needs its own, though
    the one that starts the statement can go by the TARGET in front. A statement cannot start with this "mode", which would be
    the command. *)
-reported        = "alt" | "speed" | "battery" | "heading" | "armed"
+reported        = "alt" | "speed" | "battery" | "heading" | "armed" | "arrived"
                 | "mode" mode_name ;
 
 
@@ -138,7 +144,7 @@ NEWLINE         = ? a line end ? ;
 BLANK           = " " | ? a tab ? ;
 COMMENT         = "#" { ? any character except a line end ? } ;
 
-(* Words of expressions and if, and others kept back so that adding them breaks no script. *)
+(* Words of expressions, if and repeat, and others kept back so that adding them breaks no script. *)
 RESERVED        = "let" | "if" | "else" | "when" | "while" | "for" | "in" | "repeat"
                 | "end" | "def" | "return" | "and" | "or" | "not"
                 | "true" | "false" ;
@@ -146,5 +152,5 @@ RESERVED        = "let" | "if" | "else" | "when" | "while" | "for" | "in" | "rep
 KEYWORD         = "arm" | "disarm" | "interlock" | "takeoff" | "land" | "rtl" | "mode"
                 | "goto" | "mission" | "param" | "help" | "report" | "status" | "vars"
                 | "vehicles" | "heading" | "speed" | "battery" | "position" | "armed"
-                | "wait" | "until" | "all" | "north" | "south" | "east" | "west" | "surge" | "sway" | "heave"
+                | "arrived" | "wait" | "until" | "script" | "all" | "north" | "south" | "east" | "west" | "surge" | "sway" | "heave"
                 | "lat" | "lon" | "alt" | "up" | "down" ;

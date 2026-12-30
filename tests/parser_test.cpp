@@ -96,7 +96,7 @@ void noise()
 {
     static const char* const PIECES[] = {
         "arm", "goto", "north", "surge", "sway", "heave", "alt", "up", "lat", "lon", "takeoff", "mode",
-        "let", "x", "x =", "=", ";", "(", ")", "{", "}", "+", "-", "*", "/", "@2 {", "if", "else", "if alt > 1", "if armed {", "} else {", "@2 alt", "alt", "armed", "\n", "\r\n", "10", "10m", "-5", "2.5ft", "$x", "@2", "@[1-4,6]",
+        "let", "x", "x =", "=", ";", "(", ")", "{", "}", "+", "-", "*", "/", "@2 {", "if", "else", "repeat", "repeat 2 {", "repeat x while alt > 1 {", "if alt > 1", "if armed {", "} else {", "@2 alt", "alt", "armed", "arrived", "\n", "\r\n", "10", "10m", "-5", "2.5ft", "$x", "@2", "@[1-4,6]",
         "@x", "@[x,2]", "5m/s", "m/s", "wait", "until", "wait until alt", "not", "armed", "for", "<", ">=", "==", "!=", "!", "true", "and", "or", "x and", "x ==", "5%", "2min", "@all", "@[", "\"", "\"a b\"", "#", "param", "set", "get", "report", "status", "vars", "while", "\\", "\xE2\x86\x92",
     };
     std::mt19937 rng(1);
@@ -181,6 +181,41 @@ int main()
     reads_as("if a { if b { land } else { rtl } }", "if a { if b { land } else { rtl } }");
     reads_as("@2 { arm; if mode auto { land }; rtl }", "@2 { arm; if mode \"auto\" { land }; rtl }");
     reads_as("if a { h; (mode x) }", "if a { h; (mode \"x\") }");
+    reads_as("REPEAT 4{land}", "repeat 4 { land }");
+    reads_as("@[1-3] repeat (n+1) While (alt>5m) and armed {\n land\n report alt; }",
+             "@[1-3] repeat (n + 1) while alt > 5m and armed { land; report alt }");
+    reads_as("repeat n while mode altitude hold { if a { land } else { rtl } }",
+             "repeat n while mode \"altitude hold\" { if a { land } else { rtl } }");
+    reads_as("if a { repeat 2 { land } }", "if a { repeat 2 { land } }");
+    reads_as("help while", "help repeat");
+    reads_as("Script LIST", "script list");
+    reads_as("script check 2-legs", "script check \"2-legs\"");
+    reads_as("script show run", "script show \"run\"");
+    refused("script check", 1, 13, "script check survey");
+    refused("script show", 1, 12, "script show survey");
+    for (const char* n : { "survey", "survey.swash", "2-legs", "2legs", "land", "if", "1.5m", "north_field", "\xC3\xA9t\xC3\xA9", "-a", "." })
+        reads_as(std::string("script run ") + n + " # so", std::string("script run \"") + n + "\"");
+    reads_as("script run \"north field\"", "script run \"north field\"");
+    refused("script", 1, 7, "needs list");
+    refused("script survey", 1, 8, "needs list");
+    refused("script run", 1, 11, "needs a name");
+    refused("script run ; land", 1, 12, "needs a name");
+    refused("script run 5m/s", 1, 12, "quotes");
+    refused("script run ../a", 1, 14, "");
+    refused("script run a b", 1, 14, "Unexpected");
+    refused("script = 5", 1, 1, "cannot be a name");
+    refused("@2 script list", 1, 4, "no vehicles");
+    refused("@2 { script run a }", 1, 6, "no vehicles");
+    refused("repeat", 1, 7, "needs a number");
+    refused("repeat 4m { land }", 1, 8, "without a unit");
+    refused("repeat 4", 1, 9, "goes in { }");
+    refused("repeat 4 times { land }", 1, 10, "goes in { }");
+    refused("repeat 4 while { land }", 1, 16, "needs a condition");
+    refused("repeat 4 while a = 5 { land }", 1, 18, "write ==");
+    refused("repeat while a { land }", 1, 8, "needs a limit");
+    refused("while a { land }", 1, 1, "goes with repeat");
+    refused("repeat 4 { land", 1, 10, "closing } is missing");
+    refused("repeat 4 { land } else { rtl }", 1, 19, "after the } of an if");
     refused("if", 1, 3, "needs a condition");
     refused("if a", 1, 5, "goes in { }");
     refused("if a = 5 { land }", 1, 6, "write ==");
@@ -215,6 +250,7 @@ int main()
     reads_as("@2 { alt; armed and h < alt }", "@2 { alt; armed and h < alt }");
     reads_as("@2 h < alt", "@2 h < alt");
     reads_as("wait until not armed", "wait until not armed");
+    reads_as("wait until ARRIVED and @2 arrived for 5s", "wait until arrived and @2 arrived for 5s");
     reads_as("wait until not mode altitude hold for 5s", "wait until not mode \"altitude hold\" for 5s");
     reads_as("wait until mode (m)", "wait until mode (m)");
     reads_as("help wait", "help wait");
@@ -329,6 +365,7 @@ int main()
         return r.ok() && is_critical(std::get<swash::VehicleCommand>(r.statements.at(0).body).action);
     };
     check(critical("arm") && critical("@all disarm") && critical("interlock low"), "critical actions");
+    check(critical("repeat 2 { arm }") && !critical("repeat 2 { land }"), "critical inside a repeat");
     check(critical("if a { land } else if b { arm }") && !critical("if a { land }"), "critical inside an if");
     check(!critical("land") && !critical("rtl") && !critical("takeoff 5"), "actions that are not");
 

@@ -163,6 +163,7 @@ std::string expression(const Operand& o)
             case Reading::What::Speed:   return std::string("speed");
             case Reading::What::Battery: return std::string("battery");
             case Reading::What::Armed:   return std::string("armed");
+            case Reading::What::Arrived: return std::string("arrived");
             case Reading::What::Mode:    return "mode " + mode_text(*r.mode);
             }
             return std::string();
@@ -276,21 +277,25 @@ std::string text(const If& f)
     return s + " else " + (chained ? to_string(other[0].action) : text(other));
 }
 
+std::string text(const Repeat& r)
+{
+    return "repeat " + text(r.count) + (r.condition ? " while " + expression(*r.condition) : "") + " " + text(r.body->list);
+}
+
 } // namespace
 
 std::string to_string(const Operand& o) { return expression(o); }
 
 bool is_critical(const Action& action)
 {
-    if (const If* f = std::get_if<If>(&action)) {
-        const auto any = [](const std::shared_ptr<const Commands>& side) {
-            if (side)
-                for (const Command& c : side->list)
-                    if (is_critical(c.action)) return true;
-            return false;
-        };
-        return any(f->then) || any(f->otherwise);
-    }
+    const auto any = [](const std::shared_ptr<const Commands>& side) {
+        if (side)
+            for (const Command& c : side->list)
+                if (is_critical(c.action)) return true;
+        return false;
+    };
+    if (const If* f = std::get_if<If>(&action))         return any(f->then) || any(f->otherwise);
+    if (const Repeat* r = std::get_if<Repeat>(&action)) return any(r->body);
     return std::holds_alternative<Arm>(action) || std::holds_alternative<Disarm>(action) ||
            std::holds_alternative<Interlock>(action);
 }
@@ -312,6 +317,7 @@ std::string to_string(const Action& action)
         [](const Wait& w)         { return text(w); },
         [](const Evaluate& e)     { return statement_text(e.value); },
         [](const If& f)           { return text(f); },
+        [](const Repeat& r)       { return text(r); },
     }, action);
 }
 
@@ -322,6 +328,11 @@ std::string to_string(const Statement& statement)
         [](const Help& h)     { return h.topic.empty() ? std::string("help") : "help " + h.topic; },
         [](const Vars&)       { return std::string("report vars"); },
         [](const Vehicles&)   { return std::string("report vehicles"); },
+        [](const ScriptList&) { return std::string("script list"); },
+        [](const ScriptUse& u) {
+            const char* const what = u.what == ScriptUse::What::Run ? "run " : u.what == ScriptUse::What::Check ? "check " : "show ";
+            return std::string("script ") + what + quoted(u.name);
+        },
         [](const VehicleCommand& c) {
             return (c.target ? expression(*c.target) + " " : std::string()) + to_string(c.action);
         },

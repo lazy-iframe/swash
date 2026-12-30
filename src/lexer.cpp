@@ -336,7 +336,7 @@ bool is_keyword(std::string_view word)
     static constexpr std::string_view KEYWORDS[] = {
         "arm", "disarm", "interlock", "takeoff", "land", "rtl", "mode", "goto", "mission", "param",
         "help", "all", "report", "status", "vars", "vehicles", "heading", "speed", "battery",
-        "position", "armed", "wait", "until",
+        "position", "armed", "arrived", "wait", "until", "script",
         "north", "south", "east", "west", "surge", "sway", "heave", "lat", "lon", "alt", "up", "down",
     };
     return one_of(word, KEYWORDS);

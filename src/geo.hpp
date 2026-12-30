@@ -32,4 +32,7 @@ NorthEast offset_of(const Body& b, double heading_deg);
 // The caller checks for that, and for a latitude past 90.
 Pose::Point moved(Pose::Point from, NorthEast by);
 
+// How far `to` is from `from` over the ground, in metres. For short distances, as moved() is.
+double distance_between(Pose::Point from, Pose::Point to);
+
 } // namespace swash

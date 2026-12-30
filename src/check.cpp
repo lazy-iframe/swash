@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <set>
 #include <utility>
 
@@ -56,6 +57,15 @@ public:
             },
             [&](const Vars& v)           { out.push_back(v); },
             [&](const Vehicles& v)       { out.push_back(v); },
+            [&](const ScriptList& l) {
+                if (!host_.scripts) throw Failure{ s.at, "There are no scripts here" };
+                out.push_back(l);
+            },
+            // One by itself never gets here: the session runs what is in it instead.
+            [&](const ScriptUse& u) {
+                const char* const what = u.what == ScriptUse::What::Run ? "run" : u.what == ScriptUse::What::Check ? "check" : "show";
+                throw Failure{ s.at, std::string("script ") + what + " goes on a line by itself, and not in a script" };
+            },
             [&](const VehicleCommand& c) {
                 Targets to;
                 if (c.target) to = targets(*c.target);
@@ -66,6 +76,14 @@ public:
                 for (const Command& c : b.commands) out.push_back(act(to, b.target, c.action, c.at));
             },
         }, s.body);
+    }
+
+    // Goes on after a mistake, for more of them.
+    void past_mistake()
+    {
+        in_if_     = {};
+        in_repeat_ = false;
+        mistaken_  = true;
     }
 
     struct Warning { Span at; std::string message; };
@@ -162,13 +180,19 @@ private:
     {
         warn_of_itself(o);
         for_each_reading(o, [&](const Reading& r) {
-            if (r.what == Reading::What::Mode ? !host_.in_mode : !host_.readings)
+            const bool arrived = r.what == Reading::What::Arrived;
+            if (r.what == Reading::What::Mode ? !host_.in_mode : !host_.readings || (arrived && !host_.pose))
                 throw Failure{ at, "\"" + to_string(o) + "\" is not supported here" };
             const std::optional<uint32_t> one  = vehicle_of(r);
             const Wait                    asks{ Operand{ Reading{ r.what, r.mode, {} }, {} }, {} };
             Targets asked = vehicles;
             if (one) asked.assign(1, *one);
-            for (const uint32_t v : asked) possible_for(v, asks, modes_named(*asks.until), at);
+            for (const uint32_t v : asked) {
+                if (arrived && !going_.count(v) && !mistaken_)
+                    throw Failure{ at, "\"arrived\" is about a goto. Vehicle " + std::to_string(v) + " needs one "
+                                       "earlier on the line, with no takeoff, land, rtl, mode or mission after it" };
+                possible_for(v, asks, modes_named(*asks.until), at);
+            }
         });
     }
 
@@ -410,22 +434,87 @@ private:
     {
         if (const Evaluate* e = std::get_if<Evaluate>(&action)) return show(front, front_as, *e, at);
         if (const If* f = std::get_if<If>(&action))             return branch(front, front_as, *f, at);
+        if (const Repeat* r = std::get_if<Repeat>(&action))     return loop(front, front_as, *r, at);
         return command(front, front_as, action, at);
+    }
+
+    // Whom an `if` or `repeat` is for, if no vehicles are in front of it.
+    Targets on_screen(const std::optional<Operand>& condition, std::optional<Operand>& front_as,
+                      const std::string& word, Span at) const
+    {
+        // Not a matter to guess at, with commands to send.
+        if (condition)
+            for_each_reading(*condition, [&](const Reading& r) {
+                if (r.of)
+                    throw Failure{ at, "Say which vehicles this is for, in front of the " + word + ", such as " +
+                                       to_string(*r.of) + " " + word + " ..." };
+            });
+        const Targets out = targets(at);
+        front_as = Operand{ VehicleList{ false, { { out[0], out[0] } }, {} }, at };
+        return out;
+    }
+
+    Loop loop(const Targets& front, std::optional<Operand> front_as, const Repeat& r, Span at)
+    {
+        if (in_repeat_) throw Failure{ at, "A repeat cannot go inside another" };
+        const double count = number(plain(r.count));
+        if (count != std::floor(count) || count < 1.0 || count > REPEAT_LIMIT)
+            throw Failure{ r.count.at, "repeat takes a whole number from 1 to " + std::to_string(REPEAT_LIMIT) };
+
+        Loop out{ (int)count, 0, {}, front, {} };
+        if (r.condition) out.condition = resolve(*r.condition);
+        if (front.empty()) out.vehicles = on_screen(out.condition, front_as, "repeat", at);
+
+        const auto pass = [&] {
+            if (r.condition) {
+                Operand c = resolve(*r.condition);
+                if (has_reading(c)) {
+                    address(c, out.vehicles, front_as, at, true);
+                    readable(c, out.vehicles, at);
+                }
+                const Result kind = evaluate(c, unknown);
+                if (kind.known)
+                    throw Failure{ r.condition->at, "This never changes. Repeat while something the vehicle reports is so, "
+                                                    "such as battery > 30%" };
+                condition(kind, "A repeat while", r.condition->at);
+                out.condition = std::move(c);
+            }
+            Steps steps;
+            for (const Command& c : r.body->list) steps.list.push_back(act(out.vehicles, front_as, c.action, c.at));
+            return std::make_shared<const Steps>(std::move(steps));
+        };
+        const std::set<uint32_t> before = going_;
+        in_repeat_ = true;
+        ++in_if_;
+        out.body = pass();
+        // Again from where that leaves off: a goto from before the repeat may be over by then.
+        // Later passes start as the second does.
+        if (out.count > 1) {
+            const size_t warned = warnings_.size();
+            try {
+                pass();
+            } catch (Failure& f) {
+                f.message = "The second time round: " + f.message;
+                throw;
+            }
+            warnings_.erase(warnings_.begin() + (std::ptrdiff_t)warned, warnings_.end());
+        }
+        --in_if_;
+        in_repeat_ = false;
+        if (r.condition) keep_going(before);   // there may have been no pass at all
+        return out;
+    }
+
+    // Leaves on a goto only those that are in `others` as well.
+    void keep_going(const std::set<uint32_t>& others)
+    {
+        for (auto it = going_.begin(); it != going_.end();) it = others.count(*it) ? std::next(it) : going_.erase(it);
     }
 
     Branch branch(const Targets& front, std::optional<Operand> front_as, const If& f, Span at)
     {
         Branch out{ resolve(f.condition), front, {}, {} };
-        if (front.empty()) {
-            // Not a matter to guess at, with commands to send.
-            for_each_reading(out.condition, [&](const Reading& r) {
-                if (r.of)
-                    throw Failure{ at, "Say which vehicles this is for, in front of the if, such as " +
-                                       to_string(*r.of) + " if ..." };
-            });
-            out.vehicles = targets(at);
-            front_as     = Operand{ VehicleList{ false, { { out.vehicles[0], out.vehicles[0] } }, {} }, at };
-        }
+        if (front.empty()) out.vehicles = on_screen(out.condition, front_as, "if", at);
         if (has_reading(out.condition)) {
             address(out.condition, out.vehicles, front_as, at, true);
             readable(out.condition, out.vehicles, at);
@@ -438,10 +527,14 @@ private:
                 for (const Command& c : commands->list) steps.list.push_back(act(out.vehicles, front_as, c.action, c.at));
             return std::make_shared<const Steps>(std::move(steps));
         };
+        // After it, only those on a goto whichever way it went.
+        const std::set<uint32_t> before = going_;
         ++in_if_;
-        out.then      = side(f.then);
+        out.then = side(f.then);
+        const std::set<uint32_t> then = std::exchange(going_, before);
         out.otherwise = side(f.otherwise);
         --in_if_;
+        keep_going(then);
         return out;
     }
 
@@ -501,8 +594,12 @@ private:
             [&](Wait& w)         { wait(w, out.vehicles, front_as, at); },
             [](Evaluate&)        {},   // see show()
             [](If&)              {},   // and branch()
+            [](Repeat&)          {},   // and loop()
         }, out.action);
 
+        if (is_critical(out.action) && in_repeat_)
+            throw Failure{ at, "\"" + to_string(out.action) + "\" cannot be repeated, being asked about only once. "
+                               "Put it outside the repeat" };
         if (is_critical(out.action) && !host_.confirm)
             throw Failure{ at, "\"" + to_string(out.action) + "\" has to be confirmed, "
                                "and there is no way to do that here" };
@@ -513,7 +610,21 @@ private:
             for (const uint32_t v : out.vehicles)
                 possible_for(v, out.action, name ? std::vector<std::string>{ *name } : std::vector<std::string>{}, at);
         }
+        follow(out);
         return out;
+    }
+
+    // Which vehicles are on their way to a goto, once this has been sent.
+    void follow(const Send& s)
+    {
+        const Action& a = s.action;
+        if (std::holds_alternative<Goto>(a)) {
+            going_.insert(s.vehicles.begin(), s.vehicles.end());
+        } else if (std::holds_alternative<Takeoff>(a) || std::holds_alternative<Land>(a) ||
+                   std::holds_alternative<ReturnToLaunch>(a) || std::holds_alternative<SetMode>(a) ||
+                   std::holds_alternative<Mission>(a)) {
+            for (const uint32_t v : s.vehicles) going_.erase(v);
+        }
     }
 
     // Whether this vehicle can ever do it. `modes` are those named in it.
@@ -592,23 +703,32 @@ private:
     std::set<uint32_t>           connected_;
     std::vector<Warning>         warnings_;
     int                          in_if_ = 0;
+    bool                         in_repeat_ = false;
+    bool                         mistaken_ = false;   // so a goto may be missing from going_
+    std::set<uint32_t>           going_;     // on a goto, at this point of the line
     std::set<std::pair<size_t, std::string>> warned_;   // once for each name in a statement
 };
 
 } // namespace
 
 Plan check(std::string_view source, const std::vector<Statement>& statements,
-           std::map<std::string, Value> variables, const Host& host)
+           std::map<std::string, Value> variables, const Host& host, bool all)
 {
     Plan    plan;
     Checker checker(std::move(variables), host);
-    try {
-        for (const Statement& s : statements) checker.step(s, plan.steps);
-        for (const Checker::Warning& w : checker.warnings()) plan.warnings.push_back(locate(source, w.at, w.message));
-    } catch (Failure& f) {
-        plan.steps.clear();
-        plan.error = locate(source, f.at, std::move(f.message));
+    for (const Statement& s : statements) {
+        try {
+            checker.step(s, plan.steps);
+        } catch (Failure& f) {
+            plan.errors.push_back(locate(source, f.at, std::move(f.message)));
+            // Without the variable, what uses it would be wrong too.
+            if (!all || std::holds_alternative<Assignment>(s.body)) break;
+            checker.past_mistake();
+        }
     }
+    if (!plan.errors.empty()) plan.steps.clear();
+    else
+        for (const Checker::Warning& w : checker.warnings()) plan.warnings.push_back(locate(source, w.at, w.message));
     return plan;
 }
 

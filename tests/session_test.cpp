@@ -109,6 +109,7 @@ struct Fake {
             targets.push_back(t);
             return call("goto " + std::to_string(v));
         };
+        h.scripts   = [] { return swash::Scripts{}; };
         h.report    = [this](V v, const swash::Report& r) { return call(std::to_string(v) + " " + to_string(swash::Action(r))); };
         h.param_set = [this](V v, const std::string& n, double x) {
             return call("set " + std::to_string(v) + " " + n + " " + std::to_string(x));
@@ -917,7 +918,7 @@ void noise()
         "arm", "disarm", "land", "goto", "north", "surge", "sway", "heave", "alt", "up", "lat", "lon",
         "takeoff", "mode", "guided", "x", "x =", "=", "(", ")", "+", "*", "@2 {", "}", ";", ";", "10", "10m", "5s", "-5", "@2",
         "@[1-4,6]", "@x", "@[x,2]", "@all", "@[1-4000000000]", "param set A 1", "report vars", "report alt",
-        "x = 5;", "x = true;", "x ==", "!=", "!", "not", "true", "<", "x = @[1-3];", "goto surge 5", "takeoff 5;", "interlock high;", "wait 8s;", "alt", "armed", "@2 alt", "@[1,2] armed", "if armed { land }", "@[1,2] if alt > 5m {", "}", "else {", "-", "/", "wait until not", "and", "or",
+        "x = 5;", "x = true;", "x ==", "!=", "!", "not", "true", "<", "x = @[1-3];", "goto surge 5", "takeoff 5;", "interlock high;", "wait 8s;", "alt", "armed", "@2 alt", "@[1,2] armed", "if armed { land }", "script", "list", "run", "script run", "script check x", "script show x", "repeat 2 {", "@[1,2] repeat 3 while alt > 5m {", "repeat x while armed { land }", "@[1,2] if alt > 5m {", "}", "else {", "-", "/", "wait until not", "and", "or",
         "wait until alt > 9m;", "wait until alt > 90m;", "wait until not armed for 9s;", "wait", "until", ">", "for",
     };
     std::mt19937 rng(1);
@@ -950,6 +951,297 @@ void noise()
                 check(yes, "critical without a yes: " + line);
     }
     check(ran > 2000, "enough of the noise ran");
+}
+
+void arriving()
+{
+    const auto has = [](const std::string& s, const char* part) { return s.find(part) != std::string::npos; };
+    // Vehicle `v` where its last goto took it, but for so many metres north and up.
+    const auto put = [](Fake& f, uint32_t v, size_t target, double north, double up, double speed) {
+        const swash::GotoTarget& t = f.targets[target];
+        f.poses[v]    = { { { t.lat + north / 111200.0, t.lon } }, 0.0, t.height_m + up };
+        f.readings[v] = { t.height_m + up, 0.0, speed, 80.0, true };
+    };
+    {   // A flight in two legs.
+        Fake           f;
+        swash::Session s(f.host());
+        check(s.run("goto north 50 alt 20; wait until arrived; goto east 50; wait until arrived; land") && s.busy() &&
+                  f.all_calls() == "goto 1", "waits on the way  " + f.errors);
+        put(f, 1, 0, 0.0, 0.0, 3.0);  s.poll();
+        check(f.calls.size() == 1, "flying through is not arriving");
+        put(f, 1, 0, 2.5, 0.0, 0.1);  s.poll();
+        check(f.calls.size() == 1, "2.5 m off is not there");
+        put(f, 1, 0, 0.0, -1.5, 0.1); s.poll();
+        check(f.calls.size() == 1, "nor 1.5 m below");
+        put(f, 1, 0, 0.0, -0.9, 0.0); f.readings[1].climb_mps = 1.5; s.poll();
+        check(f.calls.size() == 1, "nor still climbing");
+        f.poses[1].position.reset();  s.poll();
+        check(f.calls.size() == 1, "nor where it is not known");
+        put(f, 1, 0, -1.5, 0.8, 0.4); s.poll();
+        check(f.all_calls() == "goto 1, goto 1" && s.busy(), "the next leg, and not there at once  " + f.all_calls());
+        put(f, 1, 1, 0.0, -30.0, 0.1); s.poll();   // it gave no height, so that is not looked at
+        check(f.all_calls() == "goto 1, goto 1, land 1" && !s.busy() && f.errors.empty(), "arrives  " + f.errors);
+    }
+    {   // Each at its own place, all at once.
+        Fake           f;
+        f.poses[2] = { { { 47.5, 8.6 } }, 0.0, 10.0 };
+        swash::Session s(f.host());
+        s.run("@[1,2] { goto north 50 alt 20; wait until arrived; land }");
+        put(f, 1, 0, 0.0, 0.0, 0.0); s.poll();
+        check(s.busy() && f.calls.size() == 2, "one of two");
+        put(f, 1, 0, 9.0, 0.0, 0.0); put(f, 2, 1, 0.0, 0.0, 0.0); s.poll();
+        check(s.busy() && f.calls.size() == 2, "the other, the first having left");
+        put(f, 1, 0, 0.0, 0.0, 0.0); s.poll();
+        check(!s.busy() && f.calls.size() == 4, "both");
+    }
+    {   // It says how far off it is.
+        Fake           f;
+        swash::Session s(f.host());
+        s.run("goto north 50 alt 20; wait until arrived for 5s; land");
+        f.clock += 6.0; s.poll();
+        check(!s.busy() && f.all_calls() == "goto 1" &&
+                  has(f.errors, "arrived: not so after 5 s. It is 50.0 m from where it was sent, 10.0 m below the height "
+                                "and moving at 0.5 m/s"), "too late  " + f.errors);
+        f.errors.clear();
+        f.poses[1] = {};
+        s.run("goto lat 1 lon 2 alt 3; arrived; wait until arrived for 5s");
+        f.clock += 6.0; s.poll();
+        check(has(f.out, "Whether it has arrived is not known") && has(f.errors, "Whether it has arrived is not known"),
+              "not known  " + f.out + f.errors);
+        f.errors.clear();
+        s.run("@1 goto lat 1 lon 2 alt 3; @2 goto up 0; wait until @2 arrived and @1 arrived for 5s");
+        f.clock += 6.0; s.poll();
+        check(has(f.errors, "Vehicle 2 has arrived. Whether vehicle 1 has arrived is not known"), "of others  " + f.errors);
+    }
+    {   // Across the date line.
+        Fake           f;
+        f.poses[1] = { { { 0.0, 179.99999 } }, 0.0, 10.0 };
+        swash::Session s(f.host());
+        s.run("goto lat 0 lon -179.99999 alt 10; wait until not arrived for 5s; land");
+        check(s.busy() == false && f.all_calls() == "goto 1, land 1", "2.2 m is too far  " + f.errors);
+        f.calls.clear();
+        s.run("goto lat 0 lon -179.999995 alt 10; wait until arrived for 5s; land");
+        check(!s.busy() && f.all_calls() == "goto 1, land 1", "1.7 m is not  " + f.errors);
+    }
+    does("goto up 0; wait until arrived; land", "goto 1, land 1");
+    does("goto up 0; param set A 1; report alt; @2 land; wait until arrived", "goto 1, set 1 A 1.000000, 1 report alt, land 2");
+    does("goto up 0; if alt > 5m { goto up 0 } else { land; goto up 0 }; wait until arrived", "goto 1, goto 1");
+    does("if alt > 5m { goto up 0; wait until arrived; land }", "goto 1, land 1");
+
+    refused("wait until arrived", "arrived\" is about a goto. Vehicle 1 needs one");
+    refused("arrived", "about a goto");
+    refused("arrived = 5", "word of the language");
+    refused("goto up 0; wait until @2 arrived", "Vehicle 2 needs one");
+    refused("goto up 0; @[1,2] wait until arrived", "Vehicle 2 needs one");
+    refused("wait until arrived; goto up 0", "about a goto");
+    refused("goto up 0; if arrived == 5m { land }", "true or false and a length");
+    for (const char* c : { "takeoff 5m", "land", "rtl", "mode guided", "mission start", "mission pause" })
+        refused(std::string("goto up 0; ") + c + "; wait until arrived", "about a goto");
+    refused("goto up 0; if alt > 5m { land }; wait until arrived", "about a goto");
+    refused("if alt > 5m { goto up 0 }; wait until arrived", "about a goto");
+    refused("if alt > 5m { goto up 0 } else { wait until arrived }", "about a goto");
+    {   // Not carried from one line to the next.
+        Fake           f;
+        swash::Session s(f.host());
+        s.run("goto up 0");
+        check(!s.run("wait until arrived"), "the goto of an earlier line");
+    }
+}
+
+void repeating()
+{
+    const auto has = [](const std::string& s, const char* part) { return s.find(part) != std::string::npos; };
+    does("repeat 3 { land }; rtl", "land 1, land 1, land 1, rtl 1");
+    does("n = 2; @[1,2] repeat n { land; rtl }", "land 1, land 2, rtl 1, rtl 2, land 1, land 2, rtl 1, rtl 2");
+    does("@2 { mode guided; repeat 2 { land }; rtl }", "mode 2 guided, land 2, land 2, rtl 2");
+    does("if alt > 5m { repeat 2 { land } }; repeat 2 { if alt > 50m { rtl } else { land } }", "land 1, land 1, land 1, land 1");
+    does("repeat 2 while alt > 50m { land }; rtl", "rtl 1");
+    does("@1 repeat 2 while @2 alt > 5m and @1 alt > 5m { land }", "land 1, land 1");
+    does("repeat 100 { land }", [] { std::string s = "land 1"; for (int i = 1; i < 100; ++i) s += ", land 1"; return s; }());
+    does("repeat 2 { goto up 0; wait until arrived }; wait until arrived; land", "goto 1, goto 1, land 1");
+    does("goto up 0; repeat 3 while arrived { report alt }; wait until arrived", "goto 1, 1 report alt, 1 report alt, 1 report alt");
+
+    refused("land; repeat 0 { land }", "column 14: repeat takes a whole number from 1 to 100");
+    refused("repeat -1 { land }", "from 1 to 100");
+    refused("repeat 2.5 { land }", "whole number");
+    refused("repeat 101 { land }", "from 1 to 100");
+    refused("repeat m { land }", "Nothing called");
+    refused("t = 5s; repeat t { land }", "without a unit");
+    refused("repeat 2 { repeat 2 { land } }", "inside another");
+    refused("repeat 2 { if armed { land } else { repeat 2 { land } } }", "inside another");
+    for (const char* c : { "arm", "disarm", "interlock low", "if armed { disarm }" })
+        refused(std::string("land; repeat 2 { ") + c + " }", "cannot be repeated");
+    refused("repeat 2 while true { land }", "never changes");
+    refused("repeat 2 while alt { land }", "true or false");
+    refused("repeat 2 while @2 alt > 5m { land }", "in front of the repeat, such as @2 repeat");
+    refused("repeat 2 { land; takeoff nope }", "Nothing called");
+    refused("goto up 0; repeat 2 { wait until arrived; land }", "The second time round: \"arrived\" is about a goto");
+    refused("repeat 2 while alt > 5m { goto up 0 }; wait until arrived", "about a goto");
+    does("goto up 0; repeat 1 { wait until arrived; land }", "goto 1, land 1");
+
+    {   // Each vehicle leaves when it is false for it, and all come back for what follows.
+        Fake f;
+        const auto battery = [&](uint32_t v, double b) { f.readings[v] = swash::Readings{ 10.0, 0.0, 0.0, b, true }; };
+        battery(1, 80); battery(2, 40); battery(3, 20);
+        swash::Session s(f.host());
+        s.run("@[1-3] repeat 3 while battery > 30% { land; wait 5s }; @[1-3] rtl");
+        check(f.all_calls() == "land 1, land 2" && s.busy(), "first pass  " + f.all_calls());
+        battery(2, 10); s.poll();
+        check(f.calls.size() == 2, "not looked at during a pass");
+        f.clock += 5; s.poll();
+        check(f.all_calls() == "land 1, land 2, land 1", "second pass  " + f.all_calls());
+        battery(2, 90); f.clock += 5; s.poll();
+        check(f.all_calls() == "land 1, land 2, land 1, land 1", "it does not come back  " + f.all_calls());
+        f.clock += 5; s.poll();
+        check(!s.busy() && f.all_calls() == "land 1, land 2, land 1, land 1, rtl 1, rtl 2, rtl 3", "after  " + f.all_calls());
+        check(has(f.out, "[vehicle 3] repeat while battery > 30%: false after 0 of 3\nrepeat 1 of 3") &&
+                  has(f.out, "[vehicle 2] repeat while battery > 30%: false after 1 of 3\nrepeat 2 of 3"), "says so  " + f.out);
+    }
+    {   // Not known: nothing is sent to any.
+        Fake f;
+        f.readings[2] = {};
+        swash::Session s(f.host());
+        s.run("@[1,2] repeat 3 while battery > 30% { land }; rtl");
+        check(!s.busy() && f.calls.empty() && has(f.errors, "[vehicle 2] repeat while battery > 30%: battery is not known. Nothing"),
+              "not known  " + f.errors);
+    }
+    {   // A refusal ends all of it.
+        Fake f;
+        f.refuse = "rtl 1";
+        swash::Session s(f.host());
+        s.run("repeat 5 { land; rtl }; land");
+        check(!s.busy() && f.all_calls() == "land 1, rtl 1" && has(f.errors, "2 more commands were not sent"), "refused  " + f.errors);
+        check(s.run("land"), "and the next line runs");
+    }
+    {   // So does a wait that runs out, a lost vehicle, and Ctrl-C.
+        Fake           f;
+        swash::Session s(f.host());
+        s.run("repeat 5 { land; wait until alt > 90m for 5s }");
+        f.clock += 6; s.poll();
+        check(!s.busy() && f.calls.size() == 1, "a wait runs out");
+        s.run("@2 repeat 5 { land; wait 5s }");
+        f.connected = { 1 };
+        f.clock += 6; s.poll();
+        check(!s.busy() && f.calls.size() == 2, "a vehicle is lost");
+        s.run("repeat 5 { land; wait 5s }");
+        s.cancel();
+        f.clock += 60; s.poll();
+        check(!s.busy() && f.calls.size() == 3 && has(f.out, "Stopped"), "Ctrl-C");
+    }
+    {   // One warning, though it is checked twice.
+        Fake           f;
+        swash::Session s(f.host());
+        s.run("repeat 2 { wait until alt == alt }");
+        const size_t first = f.out.find("Warning");
+        check(first != std::string::npos && f.out.find("Warning", first + 1) == std::string::npos, "one warning  " + f.out);
+    }
+}
+
+void scripts()
+{
+    std::map<std::string, std::string> files;
+    const auto host = [&files](Fake& f) {
+        swash::Host h = f.host();
+        h.scripts = [&files] {
+            swash::Scripts s{ "/here", {}, {} };
+            for (const auto& [name, text] : files) s.names.push_back(name);
+            return s;
+        };
+        h.script = [&files](const std::string& name) {
+            const auto it = files.find(name);
+            return it != files.end() ? swash::Script{ it->second, {} } : swash::Script{ {}, "No script " + name };
+        };
+        return h;
+    };
+    const auto runs = [&](const char* line, bool ran, const char* calls, const char* errors) {
+        Fake           f;
+        swash::Session s(host(f));
+        s.run("h = 20m");
+        check(s.run(line) == ran && !s.busy() && f.all_calls() == calls && f.errors == errors,
+              std::string(line) + "  →  " + f.all_calls() + "  " + f.errors);
+    };
+    {
+        Fake           f;
+        swash::Session s(host(f));
+        s.run("script list");
+        files = { { "b", "" }, { "a", "" } };
+        s.run("script list; land");
+        check(f.out == "No scripts in /here\nScripts in /here:\n  a\n  b\n[vehicle 1] WILCO: land\n", "script list  " + f.out);
+    }
+    files = {
+        { "good", "# two\r\nn = 2\r\n@[1,2] {\r\n  arm\r\n  takeoff h }\r\nrepeat n { land }" },
+        { "one", "land" }, { "empty", "# nothing\n\n" }, { "typo", "land\n  lnad 5\nland 5" }, { "short", "lnad" },
+        { "unset", "land\ntakeoff nope" }, { "outer", "script run one" }, { "list", "script list\nland" },
+        { "warns", "land\nwait until alt == alt" }, { "off", "rtl\nland\nland" },
+    };
+    runs("script run good", true, "arm 1, arm 2, takeoff 1 20.000000, takeoff 2 20.000000, land 1, land 1", "");
+    runs("script run \"one\" # so", true, "land 1", "");
+    runs("script run list", true, "land 1", "");
+    runs("script run none", false, "", "No script none\n");
+    runs("script run empty", false, "", "empty: there is nothing in it to run\n");
+    runs("script run outer", false, "", "outer: line 1, column 1: script run goes on a line by itself, and not in a script\n");
+    runs("script run one; land", false, "", "column 1: script run goes on a line by itself, and not in a script\n");
+    {
+        Fake           f;
+        swash::Session s(host(f));
+        check(!s.run("script run typo") && f.calls.empty() && f.errors.find("typo: line 2, column 3: ") == 0 &&
+                  f.errors.find("\ntypo: line 3, column 6: ") != std::string::npos, "mistakes  " + f.errors);
+        f.errors.clear();
+        check(!s.run("script run short") && f.errors.find("short: line 1, column 1: ") == 0, "one line  " + f.errors);
+        f.errors.clear();
+        check(!s.run("script run unset") && f.calls.empty() && f.errors.find("unset: line 2, column 9: ") == 0, "checked first  " + f.errors);
+        f.errors.clear();
+        check(!s.run("lnad") && f.errors.find("column 1: ") == 0, "and typed again  " + f.errors);
+        s.run("script run warns");
+        check(f.out.find("warns: line 2, column 19: Warning: ") != std::string::npos, "warning  " + f.out);
+        s.cancel();
+    }
+    {   // Only looked at.
+        files["many"]   = "land 1m\n";
+        files["wrong"]  = "land\n@77 land\ngoto up nope\nwait until arrived\n@1 { repeat 2 { arm } }\nrepeat 2 { land }\nland; script run one\nm = nope\ntakeoff m";
+        files["shown"]  = "\r\n# a\r\n\tland\n\n\n\n\n\n\nrtl\n";
+        Fake           f;
+        swash::Session s(host(f));
+        check(!s.run("script check good") && f.errors.find("good: line 5, column 11: Nothing called \"h\"") == 0, "check goes by the variables  " + f.errors);
+        s.run("h = 20m");
+        f.errors.clear();
+        check(s.run("script check good") && !s.busy() && f.calls.empty() && f.asked.empty() && !s.variables().count("n") &&
+                  f.errors.empty() && f.out == "good: script ok\n", "check  " + f.out + f.errors);
+        check(!s.run("script check typo") && f.errors.find("typo: line 2, ") == 0 && f.errors.find("\ntypo: line 3, ") != std::string::npos,
+              "check, grammar  " + f.errors);
+        f.errors.clear();
+        const bool  ok = s.run("script check wrong");
+        std::string at;
+        for (size_t i = 0; (i = f.errors.find("wrong: line ", i)) != std::string::npos; ++i) at += f.errors[i + 12];
+        check(!ok && at == "23578" && f.calls.empty() && f.out == "good: script ok\n", "check, all of them  " + at + "  " + f.errors);
+        f.errors.clear();
+        check(!s.run("script check empty") && !s.run("script check none") && !s.run("script show none") && !s.run("land; script show one") &&
+                  f.errors.find("script show goes on a line by itself") != std::string::npos, "check and show, refused  " + f.errors);
+        f.out.clear();
+        check(s.run("script show shown") && !s.busy() && f.calls.empty() &&
+                  f.out == " 1  \n 2  # a\n 3  \tland\n 4  \n 5  \n 6  \n 7  \n 8  \n 9  \n10  rtl\n", "show  " + f.out);
+        check(s.run("land") && f.all_calls() == "land 1", "and the next line runs");
+    }
+    {   // Its variables stay, a refusal ends it, and it is confirmed once.
+        Fake           f;
+        swash::Session s(host(f));
+        s.run("h = 20m");
+        s.run("script run good");
+        check(s.variables().count("n") == 1 && f.asked.size() == 1, "shared with the console");
+        f.calls.clear();
+        f.refuse = "land 1";
+        s.run("script run off");
+        check(!s.busy() && f.all_calls() == "rtl 1, land 1" && f.errors.find("1 more command was not sent") != std::string::npos,
+              "ended  " + f.errors);
+    }
+    {
+        Fake           f;
+        swash::Host    h = f.host();
+        h.scripts        = {};
+        swash::Session s(h);
+        check(!s.run("land; script list") && f.calls.empty() && f.errors.find("no scripts here") != std::string::npos, "a host without");
+    }
+    refused("script run a", "There are no scripts here");
 }
 
 } // namespace
@@ -1019,6 +1311,9 @@ int main()
         refused("@all land", "No vehicle is connected", f);
     }
 
+    arriving();
+    repeating();
+    scripts();
     noise();
     std::cout << (s_failures ? "FAILED" : "ok") << "\n";
     return s_failures ? 1 : 0;

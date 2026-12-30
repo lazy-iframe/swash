@@ -100,6 +100,8 @@ struct Readings {
     std::optional<double> speed_mps;         // over the ground
     std::optional<double> battery_percent;
     std::optional<bool>   armed;
+    std::optional<double> climb_mps = {};    // up, or if negative down. Only for `arrived`, which
+                                             // without it cannot tell a climb from a hover
 };
 
 struct GotoTarget {
@@ -114,6 +116,19 @@ struct Confirmation {
         std::vector<uint32_t> vehicles;
     };
     std::vector<Item> items;
+};
+
+// The scripts there are.
+struct Scripts {
+    std::string              folder;   // where they are kept, to tell the operator
+    std::vector<std::string> names;    // as `script run` takes them
+    std::string              error;    // why they cannot be listed, or empty
+};
+
+// One of them.
+struct Script {
+    std::string text;
+    std::string error;   // why there is none, or empty
 };
 
 enum class Tone { Normal, Warning, Error };
@@ -140,6 +155,10 @@ struct Host {
     // before anything is sent, with variables filled in and lengths in metres. Not
     // the place for "wrong mode now", since an earlier command may change the mode.
     std::function<std::string(Vehicle, const Action&)> unsupported;
+
+    // ── Scripts ───────────────────────────────────────────────────────────────
+    std::function<Scripts()>                       scripts;
+    std::function<Script(const std::string& name)> script;   // the name is as it was typed
 
     // ── The operator ──────────────────────────────────────────────────────────
     // `strong` is the part of the text to bring out, a WILCO or UNABLE. Mostly empty.

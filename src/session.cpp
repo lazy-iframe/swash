@@ -32,6 +32,15 @@
 #include "swash/parser.hpp"
 
 namespace swash {
+namespace {
+
+// What counts as having arrived. As close as a hover in some wind holds, and all but
+// still, so that flying through the place is not enough.
+constexpr double ARRIVED_WITHIN_M        = 2.0;
+constexpr double ARRIVED_HEIGHT_WITHIN_M = 1.0;
+constexpr double ARRIVED_BELOW_MPS       = 0.5;
+
+} // namespace
 
 struct Session::Impl {
     struct Waiting {
@@ -48,6 +57,24 @@ struct Session::Impl {
         bool                  announced = false;
     };
 
+    // Where a goto took a vehicle.
+    struct Going {
+        GotoTarget to;
+        bool       to_height = false;   // it named one. If not the height is not looked at: a
+                                        // rover's changes with the ground
+    };
+    // And how far it has come.
+    struct Progress {
+        double away_m   = 0.0;
+        double above_m  = 0.0;   // of the height it was given, or if negative below
+        double speed_mps = 0.0;
+        bool arrived() const
+        {
+            return away_m <= ARRIVED_WITHIN_M && std::fabs(above_m) <= ARRIVED_HEIGHT_WITHIN_M &&
+                   speed_mps <= ARRIVED_BELOW_MPS;
+        }
+    };
+
     explicit Impl(Host h) : host(std::move(h)) {}
 
     Host                         host;
@@ -58,7 +85,9 @@ struct Session::Impl {
     std::optional<Pending> confirming;
     std::vector<Waiting>   waiting;         // for the command last sent
     std::optional<Timer>   timer;
+    std::map<uint32_t, Going> going;        // the last goto of each vehicle on this line
     std::string            sent;            // and what it was
+    std::string            script;          // the one it came from, for mistakes in it
     bool                   asked     = false;   // it was a report
     bool                   failed    = false;
     bool                   busy      = false;
@@ -77,15 +106,15 @@ struct Session::Impl {
                    word.empty() ? Span{} : Span{ who.size(), who.size() + word.size() });
     }
 
-    void error(const Error& e, bool script)
+    void error(const Error& e, bool lines)
     {
-        located(e, script, "", Tone::Error);
+        located(e, lines, "", Tone::Error);
     }
 
-    void located(const Error& e, bool script, const char* kind, Tone tone)
+    void located(const Error& e, bool lines, const char* kind, Tone tone)
     {
         if (host.print)
-            host.print((script ? "line " + std::to_string(e.line) + ", " : std::string()) + "column " +
+            host.print((script.empty() ? "" : script + ": ") + (lines ? "line " + std::to_string(e.line) + ", " : std::string()) + "column " +
                        std::to_string(e.column) + ": " + kind + e.message, tone, {});
     }
 
@@ -93,6 +122,7 @@ struct Session::Impl {
     {
         steps.clear();
         waiting.clear();
+        going.clear();
         timer.reset();
         confirming.reset();
         next = 0;
@@ -104,7 +134,7 @@ struct Session::Impl {
     {
         size_t left = 0;
         for (size_t i = next; i < steps.size(); ++i) {
-            left += std::holds_alternative<Branch>(steps[i]);
+            left += std::holds_alternative<Branch>(steps[i]) || std::holds_alternative<Loop>(steps[i]);
             const Send* s = std::get_if<Send>(&steps[i]);
             left += s && !std::holds_alternative<Wait>(s->action);
         }
@@ -116,17 +146,71 @@ struct Session::Impl {
 
     bool start(std::string_view source)
     {
-        const bool        script = source.find('\n') != std::string_view::npos;
+        script.clear();
         const ParseResult parsed = parse(source);
-        for (const Error& e : parsed.errors) error(e, script);
-        if (!parsed.ok()) return false;
+        if (parsed.ok() && parsed.statements.size() == 1)
+            if (const ScriptUse* u = std::get_if<ScriptUse>(&parsed.statements[0].body)) return start(*u);
+        return start(source, parsed);
+    }
 
-        Plan plan = check(source, parsed.statements, vars, host);
-        if (plan.error) {
-            error(*plan.error, script);
+    // To run it is as if what is in it had been entered here.
+    bool start(const ScriptUse& u)
+    {
+        const Script found = host.script ? host.script(u.name) : Script{ {}, "There are no scripts here" };
+        if (!found.error.empty()) {
+            error(found.error);
             return false;
         }
-        for (const Error& w : plan.warnings) located(w, script, "Warning: ", Tone::Warning);
+        if (u.what == ScriptUse::What::Show) {
+            say(numbered(found.text));
+            return true;
+        }
+        script = u.name;
+        const ParseResult parsed = parse(found.text);
+        if (parsed.ok() && parsed.statements.empty()) {
+            error(script + ": there is nothing in it to run");
+            return false;
+        }
+        return start(found.text, parsed, u.what == ScriptUse::What::Check);
+    }
+
+    // With the line numbers that mistakes are given by.
+    static std::string numbered(std::string_view text)
+    {
+        std::vector<std::string_view> lines;
+        while (!text.empty()) {
+            const size_t     end  = text.find('\n');
+            std::string_view line = text.substr(0, end);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            lines.push_back(line);
+            text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+        }
+        if (lines.empty()) return "It is empty";
+        const size_t width = std::to_string(lines.size()).size();
+        std::string  out;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string n = std::to_string(i + 1);
+            out += (i ? "\n" : "") + std::string(width - n.size(), ' ') + n + "  ";
+            out += lines[i];
+        }
+        return out;
+    }
+
+    // `only_check`: nothing is sent, asked or set.
+    bool start(std::string_view source, const ParseResult& parsed, bool only_check = false)
+    {
+        const bool lines = !script.empty() || source.find('\n') != std::string_view::npos;
+        for (const Error& e : parsed.errors) error(e, lines);
+        if (!parsed.ok()) return false;
+
+        Plan plan = check(source, parsed.statements, vars, host, only_check);
+        for (const Error& e : plan.errors) error(e, lines);
+        if (!plan.errors.empty()) return false;
+        for (const Error& w : plan.warnings) located(w, lines, "Warning: ", Tone::Warning);
+        if (only_check) {
+            say(script + ": script ok");
+            return true;
+        }
         steps = std::move(plan.steps);
         busy  = true;
 
@@ -282,6 +366,24 @@ struct Session::Impl {
         return false;
     }
 
+    // Empty if any of it is not known.
+    std::optional<Progress> progress(uint32_t v, const Readings& r) const
+    {
+        const auto it = going.find(v);
+        if (it == going.end() || !r.speed_mps) return std::nullopt;
+        const Pose pose = host.pose ? host.pose(v) : Pose{};
+        if (!pose.position) return std::nullopt;
+        const Going& g = it->second;
+        Progress     p{ distance_between(*pose.position, { g.to.lat, g.to.lon }), 0.0, *r.speed_mps };
+        if (g.to_height) {
+            if (!pose.height_m) return std::nullopt;
+            p.above_m   = *pose.height_m - g.to.height_m;
+            p.speed_mps = std::hypot(p.speed_mps, r.climb_mps.value_or(0.0));   // speed is over the ground
+        }
+        if (!std::isfinite(p.away_m) || !std::isfinite(p.above_m) || !std::isfinite(p.speed_mps)) return std::nullopt;
+        return p;
+    }
+
     // As things are now, with this vehicle where no other is named. All the readings are of
     // one moment.
     Result look(const Operand& o, uint32_t v) const
@@ -308,6 +410,9 @@ struct Session::Impl {
             case Reading::What::Speed:   number(r.speed_mps);       break;
             case Reading::What::Battery: number(r.battery_percent); break;
             case Reading::What::Armed:   truth(r.armed);            break;
+            case Reading::What::Arrived:
+                if (const auto p = progress(whose, r)) truth(p->arrived());
+                break;
             case Reading::What::Mode:
                 truth(host.in_mode ? host.in_mode(whose, std::get<std::string>(what.mode->value)) : std::nullopt);
                 break;
@@ -351,7 +456,12 @@ struct Session::Impl {
                 const std::string it   = other ? "vehicle " + std::to_string(*other) : "it";
                 const std::string It   = other ? "Vehicle " + std::to_string(*other) : "It";
                 const std::string mode = to_string(Operand{ Reading{ what.what, what.mode, {} }, {} });
-                if (!r.known)   s = armed ? "Whether " + it + " is armed is not known"
+                if (what.what == Reading::What::Arrived) {
+                    const uint32_t whose = other.value_or(v);
+                    const auto     p     = progress(whose, host.readings ? host.readings(whose) : Readings{});
+                    s = p ? It + how_far(*p) : "Whether " + it + " has arrived is not known";
+                }
+                else if (!r.known) s = armed ? "Whether " + it + " is armed is not known"
                                   : other ? "The mode of " + it + " is not known" : "Its mode is not known";
                 else if (armed) s = It + (yes ? " is armed" : " is disarmed");
                 else            s = It + (yes ? " is in " : " is not in ") + mode;
@@ -361,6 +471,21 @@ struct Session::Impl {
         std::string out;
         for (const std::string& s : said) out += (out.empty() ? "" : ". ") + s;
         return out;
+    }
+
+    // " is 34.2 m from where it was sent, 3.0 m below the height and moving at 2.1 m/s"
+    static std::string how_far(const Progress& p)
+    {
+        if (p.arrived()) return " has arrived";
+        char b[96];
+        std::snprintf(b, sizeof b, " is %.1f m from where it was sent", p.away_m);
+        std::string out = b;
+        if (std::fabs(p.above_m) > ARRIVED_HEIGHT_WITHIN_M) {
+            std::snprintf(b, sizeof b, ", %.1f m %s the height", std::fabs(p.above_m), p.above_m > 0.0 ? "above" : "below");
+            out += b;
+        }
+        std::snprintf(b, sizeof b, " and moving at %.1f m/s", p.speed_mps);
+        return out + b;
     }
 
     void execute(const Assignment& a) { vars[a.name] = a.value.value; }
@@ -374,47 +499,82 @@ struct Session::Impl {
         for (const uint32_t v : e.vehicles) show(e, v);
     }
 
-    // Decided for all of the vehicles before anything is sent to one. What is not known is
-    // neither true nor false, and to take the else for it could be the dangerous side.
-    void execute(const Branch& b)
+    // For which of the vehicles it is so, before anything is sent to one. What is not known is
+    // neither true nor false, and to take it for either could be the dangerous side: then none are,
+    // and the line has failed. `what` is what it is asked for.
+    struct Sides { std::vector<uint32_t> yes, no; };
+    Sides decide(const Operand& condition, const std::vector<uint32_t>& vehicles, const std::string& what)
     {
-        const std::string           what = "if " + to_string(b.condition);
         const std::vector<uint32_t> here = connected();
-        std::vector<uint32_t>       yes, no;
-        for (const uint32_t v : b.vehicles) {
+        Sides                       out;
+        for (const uint32_t v : vehicles) {
             std::string why;
             if (!std::binary_search(here.begin(), here.end(), v)) {
                 why = "it is no longer connected";
             } else {
                 try {
-                    const Result r = look(b.condition, v);
-                    if (r.known) (std::get<Boolean>(r.value).value ? yes : no).push_back(v);
-                    else         why = standing(b.condition, v);
+                    const Result r = look(condition, v);
+                    if (r.known) (std::get<Boolean>(r.value).value ? out.yes : out.no).push_back(v);
+                    else         why = standing(condition, v);
                 } catch (const Failure& f) {
-                    why = standing(b.condition, v) + ". " + f.message;
+                    why = standing(condition, v) + ". " + f.message;
                 }
             }
             if (why.empty()) continue;
             failed = true;
             answer(v, "", what + ": " + why + ". Nothing in it was sent", Tone::Error);
         }
+        return out;
+    }
+
+    // The steps of an `if` or `repeat`, for those of its vehicles that they are for.
+    static void take(const Steps& from, const std::vector<uint32_t>& vehicles, std::vector<Step>& out)
+    {
+        if (vehicles.empty()) return;
+        for (Step s : from.list) {
+            if (Send* c = std::get_if<Send>(&s))     c->vehicles = vehicles;
+            if (Branch* c = std::get_if<Branch>(&s)) c->vehicles = vehicles;
+            if (Loop* c = std::get_if<Loop>(&s))     c->vehicles = vehicles;
+            if (Show* c = std::get_if<Show>(&s); c && !c->vehicles.empty()) c->vehicles = vehicles;
+            out.push_back(std::move(s));
+        }
+    }
+
+    // One pass, with what is left of the repeat after it.
+    void execute(const Loop& l)
+    {
+        const std::string of  = " of " + std::to_string(l.count);
+        Loop              rest = l;
+        if (l.condition) {
+            const std::string what  = "repeat while " + to_string(*l.condition);
+            const Sides       sides = decide(*l.condition, l.vehicles, what);
+            if (failed) return;
+            for (const uint32_t v : sides.no)
+                answer(v, "", what + ": false after " + std::to_string(l.pass) + of, Tone::Normal);
+            rest.vehicles = sides.yes;
+            if (rest.vehicles.empty()) return;
+        }
+        say("repeat " + std::to_string(++rest.pass) + of);
+        std::vector<Step> now;
+        take(*l.body, rest.vehicles, now);
+        if (rest.pass < rest.count) now.push_back(std::move(rest));
+        steps.erase(steps.begin(), steps.begin() + (std::ptrdiff_t)next);   // or every pass would stay
+        next = 0;
+        steps.insert(steps.begin(), now.begin(), now.end());
+    }
+
+    void execute(const Branch& b)
+    {
+        const std::string what = "if " + to_string(b.condition);
+        const auto [yes, no]   = decide(b.condition, b.vehicles, what);
         if (failed) return;
         if (has_reading(b.condition))
             for (const uint32_t v : b.vehicles)
                 answer(v, "", what + (std::find(yes.begin(), yes.end(), v) != yes.end() ? ": true" : ": false"), Tone::Normal);
 
         std::vector<Step> chosen;
-        const auto take = [&](const std::shared_ptr<const Steps>& side, const std::vector<uint32_t>& vehicles) {
-            if (vehicles.empty()) return;
-            for (Step s : side->list) {
-                if (Send* c = std::get_if<Send>(&s))     c->vehicles = vehicles;
-                if (Branch* c = std::get_if<Branch>(&s)) c->vehicles = vehicles;
-                if (Show* c = std::get_if<Show>(&s); c && !c->vehicles.empty()) c->vehicles = vehicles;
-                chosen.push_back(std::move(s));
-            }
-        };
-        take(b.then, yes);
-        take(b.otherwise, no);
+        take(*b.then, yes, chosen);
+        take(*b.otherwise, no, chosen);
         steps.insert(steps.begin() + (std::ptrdiff_t)next, chosen.begin(), chosen.end());
     }
 
@@ -475,6 +635,20 @@ struct Session::Impl {
         say(out.empty() ? "No vehicle is connected" : out);
     }
 
+    void execute(const ScriptList&)
+    {
+        const Scripts found = host.scripts();
+        if (!found.error.empty()) {
+            failed = true;
+            return error(found.error);
+        }
+        std::string out = found.names.empty() ? "No scripts" : "Scripts";
+        if (!found.folder.empty()) out += " in " + found.folder;
+        if (!found.names.empty()) out += ":";
+        for (const std::string& n : found.names) out += "\n  " + n;
+        say(out);
+    }
+
     // To every vehicle or, if one cannot be sent it, to none.
     void execute(const Send& c)
     {
@@ -498,6 +672,7 @@ struct Session::Impl {
                 if (!why.empty()) return unsendable(v, why);
                 to.push_back(t);
             }
+            for (size_t i = 0; i < to.size(); ++i) going[c.vehicles[i]] = { to[i], g->vertical.has_value() };
         }
 
         std::vector<Waiting> out;
@@ -517,6 +692,7 @@ struct Session::Impl {
                 [&](const Report& a)       { return host.report(v, a); },
                 [&](const Wait&)           { return Pending::accepted(); },   // seen to above
                 [&](const If&)             { return Pending::accepted(); },   // a Branch
+                [&](const Repeat&)         { return Pending::accepted(); },   // a Loop
                 [&](const Evaluate&)       { return Pending::accepted(); },   // a Show, never sent
             }, c.action), false });
         }

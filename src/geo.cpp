@@ -33,6 +33,15 @@ double along(const std::optional<Offset>& o, Direction positive)
     return o->direction == positive ? m : -m;
 }
 
+// Radii of curvature of WGS84 at a latitude, in metres.
+struct Radii { double prime, meridian; };   // east-west, north-south
+Radii radii_at(double lat)
+{
+    constexpr double A = 6378137.0, F = 1.0 / 298.257223563, E2 = F * (2.0 - F);
+    const double s = std::sin(lat * DEG), w = 1.0 - E2 * s * s;
+    return { A / std::sqrt(w), A * (1.0 - E2) / (w * std::sqrt(w)) };
+}
+
 } // namespace
 
 NorthEast offset_of(const Compass& c)
@@ -50,10 +59,7 @@ NorthEast offset_of(const Body& b, double heading_deg)
 
 Pose::Point moved(Pose::Point from, NorthEast by)
 {
-    constexpr double A = 6378137.0, F = 1.0 / 298.257223563, E2 = F * (2.0 - F);
-    const double s = std::sin(from.lat * DEG), w = 1.0 - E2 * s * s;
-    const double prime    = A / std::sqrt(w);              // radius of curvature, east-west
-    const double meridian = A * (1.0 - E2) / (w * std::sqrt(w));   // and north-south
+    const auto [prime, meridian] = radii_at(from.lat);
 
     Pose::Point p;
     p.lat = from.lat + by.north_m / meridian / DEG;
@@ -64,6 +70,14 @@ Pose::Point moved(Pose::Point from, NorthEast by)
     }
     p.lon = std::remainder(from.lon + by.east_m / (prime * parallel) / DEG, 360.0);   // across the date line
     return p;
+}
+
+double distance_between(Pose::Point from, Pose::Point to)
+{
+    const auto [prime, meridian] = radii_at(from.lat);
+    const double north = (to.lat - from.lat) * DEG * meridian;
+    const double east  = std::remainder(to.lon - from.lon, 360.0) * DEG * prime * std::cos(from.lat * DEG);
+    return std::hypot(north, east);
 }
 
 } // namespace swash
